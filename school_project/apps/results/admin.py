@@ -1,23 +1,90 @@
 import csv
 
 from django.contrib import admin, messages
+from django.db.models import F, Prefetch
 from django.http import HttpResponse
 from django.urls import reverse
 from django.utils.html import format_html
 
 from . import services
 from .models import (
+    AdmissionNumberSequence,
     AcademicSession,
     ClassRoom,
+    EnrollmentReconciliationIssue,
+    EnrollmentSubjectOffering,
     GradeBand,
     PsychomotorRating,
     PsychomotorSkill,
     ResultEntry,
     SessionResult,
     Student,
+    StudentEnrollment,
     Term,
     TermResult,
 )
+
+
+class EnrollmentSessionFilter(admin.SimpleListFilter):
+    title = "academic session"
+    parameter_name = "enrollment_session"
+
+    def lookups(self, request, model_admin):
+        return AcademicSession.objects.order_by("-start_date").values_list("pk", "label")
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(enrollments__academic_session_id=self.value()).distinct()
+        return queryset
+
+
+class EnrollmentClassFilter(admin.SimpleListFilter):
+    title = "enrolled class"
+    parameter_name = "enrollment_class"
+
+    def lookups(self, request, model_admin):
+        return ClassRoom.objects.order_by("order", "name").values_list("pk", "name")
+
+    def queryset(self, request, queryset):
+        if not self.value():
+            return queryset
+        filters = {"enrollments__classroom_id": self.value()}
+        session_id = request.GET.get(EnrollmentSessionFilter.parameter_name)
+        if session_id:
+            filters["enrollments__academic_session_id"] = session_id
+        return queryset.filter(**filters).distinct()
+
+
+class TermEnrollmentClassFilter(admin.SimpleListFilter):
+    title = "enrolled class"
+    parameter_name = "result_class"
+
+    def lookups(self, request, model_admin):
+        return ClassRoom.objects.order_by("order", "name").values_list("pk", "name")
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(
+                student__enrollments__classroom_id=self.value(),
+                student__enrollments__academic_session_id=F("term__session_id"),
+            ).distinct()
+        return queryset
+
+
+class SessionEnrollmentClassFilter(admin.SimpleListFilter):
+    title = "enrolled class"
+    parameter_name = "result_class"
+
+    def lookups(self, request, model_admin):
+        return ClassRoom.objects.order_by("order", "name").values_list("pk", "name")
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(
+                student__enrollments__classroom_id=self.value(),
+                student__enrollments__academic_session_id=F("session_id"),
+            ).distinct()
+        return queryset
 
 
 @admin.register(AcademicSession)
@@ -40,7 +107,15 @@ class ClassRoomAdmin(admin.ModelAdmin):
     ordering = ("order", "name")
 
     def student_count(self, obj):
-        return obj.students.count()
+        session = AcademicSession.objects.filter(is_current=True).first()
+        if not session:
+            return 0
+        return StudentEnrollment.objects.filter(
+            academic_session=session,
+            classroom=obj,
+            status="active",
+            student__is_active=True,
+        ).count()
 
 
 class ExportCsvMixin:
@@ -64,13 +139,210 @@ class ExportCsvMixin:
     export_as_csv.short_description = "Export selected as CSV"
 
 
+def neutralize_csv_formula(value):
+    """Prefix formula-leading text with an apostrophe while exporting."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + text
+    return text
+
+
 @admin.register(Student)
 class StudentAdmin(ExportCsvMixin, admin.ModelAdmin):
-    list_display = ("admission_number", "full_name", "current_class", "gender", "is_active")
-    list_filter = ("current_class", "gender", "is_active")
-    search_fields = ("admission_number", "first_name", "last_name")
+    list_display = (
+        "latest_admission_number", "full_name", "latest_enrollment_class", "gender", "is_active"
+    )
+    list_filter = (EnrollmentSessionFilter, EnrollmentClassFilter, "gender", "is_active")
+    search_fields = ("school_student_id", "enrollments__admission_number", "first_name", "last_name")
     actions = ["export_as_csv"]
-    csv_fields = ["admission_number", "first_name", "last_name", "current_class", "gender", "guardian_name", "guardian_phone", "is_active"]
+
+    def get_queryset(self, request):
+        enrollments = StudentEnrollment.objects.select_related(
+            "academic_session", "classroom"
+        ).order_by("-academic_session__start_date")
+        session_id = request.GET.get(EnrollmentSessionFilter.parameter_name)
+        classroom_id = request.GET.get(EnrollmentClassFilter.parameter_name)
+        if session_id:
+            enrollments = enrollments.filter(academic_session_id=session_id)
+        if classroom_id:
+            enrollments = enrollments.filter(classroom_id=classroom_id)
+        return super().get_queryset(request).prefetch_related(Prefetch(
+            "enrollments",
+            queryset=enrollments,
+            to_attr="admin_enrollments",
+        ))
+
+    @admin.display(description="Session Admission Number")
+    def latest_admission_number(self, obj):
+        enrollments = getattr(obj, "admin_enrollments", [])
+        return enrollments[0].admission_number if enrollments else "—"
+
+    @admin.display(description="Session Class")
+    def latest_enrollment_class(self, obj):
+        enrollments = getattr(obj, "admin_enrollments", [])
+        return enrollments[0].classroom if enrollments else "—"
+
+    def export_as_csv(self, request, queryset):
+        session_id = request.GET.get(EnrollmentSessionFilter.parameter_name)
+        response = HttpResponse(content_type="text/csv")
+        response["Content-Disposition"] = "attachment; filename=student_export.csv"
+        writer = csv.writer(response)
+        writer.writerow([
+            "School Student ID",
+            "Academic Session",
+            "Admission Number",
+            "First Name",
+            "Last Name",
+            "Class",
+            "Gender",
+            "Guardian Name",
+            "Guardian Phone",
+            "Active",
+        ])
+        for student in queryset:
+            enrollments = getattr(student, "admin_enrollments", [])
+            enrollment = next(
+                (item for item in enrollments if str(item.academic_session_id) == str(session_id)),
+                None,
+            ) if session_id else (enrollments[0] if enrollments else None)
+            writer.writerow([
+                neutralize_csv_formula(student.school_student_id),
+                neutralize_csv_formula(enrollment.academic_session.label if enrollment else ""),
+                neutralize_csv_formula(enrollment.admission_number if enrollment else ""),
+                neutralize_csv_formula(student.first_name),
+                neutralize_csv_formula(student.last_name),
+                neutralize_csv_formula(enrollment.classroom.name if enrollment else ""),
+                neutralize_csv_formula(student.gender),
+                neutralize_csv_formula(student.guardian_name),
+                neutralize_csv_formula(student.guardian_phone),
+                neutralize_csv_formula(student.is_active),
+            ])
+        return response
+
+    export_as_csv.short_description = "Export selected as CSV"
+
+
+@admin.register(EnrollmentReconciliationIssue)
+class EnrollmentReconciliationIssueAdmin(admin.ModelAdmin):
+    list_display = (
+        "student",
+        "academic_session",
+        "legacy_classroom",
+        "legacy_admission_number",
+        "is_resolved",
+    )
+    list_filter = ("academic_session", "is_resolved")
+    search_fields = (
+        "student__first_name",
+        "student__last_name",
+        "student__school_student_id",
+        "legacy_admission_number",
+    )
+    readonly_fields = (
+        "student",
+        "academic_session",
+        "legacy_classroom",
+        "legacy_admission_number",
+        "reason",
+        "is_resolved",
+        "verified_enrollment",
+        "resolved_at",
+        "resolved_by",
+        "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(EnrollmentSubjectOffering)
+class EnrollmentSubjectOfferingAdmin(admin.ModelAdmin):
+    list_display = ("enrollment", "subject", "status", "updated_at")
+    list_filter = ("status", "subject__level", "subject__track")
+    search_fields = (
+        "enrollment__student__first_name",
+        "enrollment__student__last_name",
+        "subject__name",
+    )
+    list_editable = ("status",)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser or request.user.has_perm("results.register_students")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser or request.user.has_perm("results.register_students")
+
+
+@admin.register(AdmissionNumberSequence)
+class AdmissionNumberSequenceAdmin(admin.ModelAdmin):
+    list_display = ("academic_session", "classroom", "next_number")
+    list_filter = ("academic_session", "classroom")
+    readonly_fields = ("academic_session", "classroom", "next_number")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(StudentEnrollment)
+class StudentEnrollmentAdmin(admin.ModelAdmin):
+    list_display = (
+        "student_name", "academic_session", "classroom", "admission_number",
+        "sequence", "status", "enrollment_type",
+    )
+    list_filter = ("academic_session", "classroom", "status", "enrollment_type")
+    search_fields = (
+        "student__first_name", "student__last_name", "student__school_student_id", "admission_number"
+    )
+    readonly_fields = ("admission_number", "sequence", "created_by", "created_at", "updated_at")
+
+    @admin.display(description="Student")
+    def student_name(self, obj):
+        return obj.student.full_name
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj:
+            return self.readonly_fields + ("student", "academic_session", "classroom", "enrollment_type")
+        return self.readonly_fields
+
+    def has_add_permission(self, request):
+        return request.user.is_superuser or request.user.has_perm("results.register_students")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser or request.user.has_perm("results.register_students")
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser or request.user.has_perm("results.register_students")
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            obj.save(update_fields=["status", "updated_at"])
+            return
+
+        enrollment, _ = services.create_student_enrollment(
+            obj.student,
+            obj.academic_session,
+            obj.classroom,
+            enrollment_type=obj.enrollment_type,
+            created_by=request.user,
+        )
+        services.reconcile_enrollment_issue(enrollment, resolved_by=request.user)
+        services.allocate_enrollment_subjects(enrollment)
+        for field in self.model._meta.concrete_fields:
+            setattr(obj, field.attname, getattr(enrollment, field.attname))
 
 
 @admin.register(GradeBand)
@@ -89,18 +361,44 @@ class PsychomotorSkillAdmin(admin.ModelAdmin):
 
 @admin.register(PsychomotorRating)
 class PsychomotorRatingAdmin(admin.ModelAdmin):
-    list_display = ("student", "term", "skill", "rating")
-    list_filter = ("term", "skill__category")
-    search_fields = ("student__admission_number", "student__first_name", "student__last_name")
+    list_display = ("student_name", "session_admission_number", "term", "skill", "rating")
+    list_filter = ("term", TermEnrollmentClassFilter, "skill__category")
+    search_fields = ("student__school_student_id", "student__first_name", "student__last_name")
+
+    @admin.display(description="Student")
+    def student_name(self, obj):
+        return obj.student.full_name
+
+    @admin.display(description="Session Admission Number")
+    def session_admission_number(self, obj):
+        return obj.student.enrollments.filter(
+            academic_session_id=obj.term.session_id
+        ).values_list("admission_number", flat=True).first() or "—"
 
 
 @admin.register(ResultEntry)
 class ResultEntryAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
-    list_display = ("student", "subject", "term", "ca_score", "exam_score", "total_display", "grade_display")
-    list_filter = ("term", "subject", "student__current_class")
-    search_fields = ("student__admission_number", "student__first_name", "student__last_name")
+    list_display = (
+        "student_name", "session_admission_number", "subject", "term",
+        "ca_score", "exam_score", "total_display", "grade_display",
+    )
+    list_filter = ("term", "subject", TermEnrollmentClassFilter)
+    search_fields = (
+        "student__school_student_id", "student__enrollments__admission_number",
+        "student__first_name", "student__last_name",
+    )
     autocomplete_fields = ["student", "subject"]
+
+    @admin.display(description="Student")
+    def student_name(self, obj):
+        return obj.student.full_name
+
+    @admin.display(description="Session Admission Number")
+    def session_admission_number(self, obj):
+        return obj.student.enrollments.filter(
+            academic_session_id=obj.term.session_id
+        ).values_list("admission_number", flat=True).first() or "—"
 
     def total_display(self, obj):
         return obj.total_score
@@ -114,11 +412,27 @@ class ResultEntryAdmin(admin.ModelAdmin):
 @admin.register(TermResult)
 class TermResultAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
-    list_display = ("student", "term", "average", "position_in_class", "is_published", "is_blocked", "print_link")
-    list_filter = ("term", "is_published", "is_blocked")
-    search_fields = ("student__admission_number", "student__first_name", "student__last_name")
+    list_display = (
+        "student_name", "session_admission_number", "term", "average",
+        "position_in_class", "is_published", "is_blocked", "print_link",
+    )
+    list_filter = ("term", TermEnrollmentClassFilter, "is_published", "is_blocked")
+    search_fields = (
+        "student__school_student_id", "student__enrollments__admission_number",
+        "student__first_name", "student__last_name",
+    )
     list_editable = ("is_published", "is_blocked")
     actions = ["publish_results", "unpublish_results", "recalculate_summary", "recalculate_positions"]
+
+    @admin.display(description="Student")
+    def student_name(self, obj):
+        return obj.student.full_name
+
+    @admin.display(description="Session Admission Number")
+    def session_admission_number(self, obj):
+        return obj.student.enrollments.filter(
+            academic_session_id=obj.term.session_id
+        ).values_list("admission_number", flat=True).first() or "—"
 
     def print_link(self, obj):
         url = reverse("results:staff_result_print", args=[obj.student_id, obj.term_id])
@@ -169,11 +483,28 @@ class TermResultAdmin(admin.ModelAdmin):
 @admin.register(SessionResult)
 class SessionResultAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
-    list_display = ("student", "session", "cumulative_total", "session_average", "overall_position", "promotion_status", "is_published")
-    list_filter = ("session", "promotion_status", "is_published")
-    search_fields = ("student__admission_number", "student__first_name", "student__last_name")
+    list_display = (
+        "student_name", "session_admission_number", "session",
+        "cumulative_total", "session_average", "overall_position",
+        "promotion_status", "is_published",
+    )
+    list_filter = ("session", SessionEnrollmentClassFilter, "promotion_status", "is_published")
+    search_fields = (
+        "student__school_student_id", "student__enrollments__admission_number",
+        "student__first_name", "student__last_name",
+    )
     list_editable = ("is_published",)
     actions = ["publish_session_results", "unpublish_session_results"]
+
+    @admin.display(description="Student")
+    def student_name(self, obj):
+        return obj.student.full_name
+
+    @admin.display(description="Session Admission Number")
+    def session_admission_number(self, obj):
+        return obj.student.enrollments.filter(
+            academic_session=obj.session
+        ).values_list("admission_number", flat=True).first() or "—"
 
     def publish_session_results(self, request, queryset):
         updated = queryset.update(is_published=True)

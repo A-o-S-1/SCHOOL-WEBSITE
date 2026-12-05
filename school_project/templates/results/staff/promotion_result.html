@@ -148,7 +148,7 @@
                     <tr>
                         <td>{{ forloop.counter }}</td>
                         <td class="name">{{ item.student.full_name }}</td>
-                        <td class="admission">{{ item.student.admission_number }}</td>
+                        <td class="admission">{% if item.enrollment %}{{ item.enrollment.admission_number }}{% else %}—{% endif %}</td>
                         <td>{{ sr.first_term_total|default:"—" }}</td>
                         <td>{{ sr.second_term_total|default:"—" }}</td>
                         <td>{{ sr.third_term_total|default:"—" }}</td>

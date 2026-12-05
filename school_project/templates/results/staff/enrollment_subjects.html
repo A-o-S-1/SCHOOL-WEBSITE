@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+
+{% block title %}Subject Allocation — {{ school_info.school_name }}{% endblock %}
+
+{% block content %}
+<section class="page-hero no-print">
+    <div class="container">
+        <p class="eyebrow">Student Registration</p>
+        <h1>Subject Allocation</h1>
+        <p>{{ enrollment.student.full_name }} — {{ enrollment.classroom }} — {{ enrollment.academic_session }}</p>
+    </div>
+</section>
+<section class="section no-print">
+    <div class="container container--narrow">
+        {% if offerings %}
+        <form method="post" class="site-form">
+            {% csrf_token %}
+            {% for offering in offerings %}
+            <div class="form-field">
+                <label for="offering_{{ offering.pk }}">{{ offering.subject.name }}</label>
+                <select id="offering_{{ offering.pk }}" name="offering_{{ offering.pk }}">
+                    <option value="offered" {% if offering.status == "offered" %}selected{% endif %}>Offered</option>
+                    <option value="not_offered" {% if offering.status == "not_offered" %}selected{% endif %}>Not Offered</option>
+                </select>
+            </div>
+            {% endfor %}
+            <button type="submit" class="btn btn--accent">Save Subject Allocation</button>
+        </form>
+        {% else %}
+        <p>No Phase 2 subject allocation exists for this enrollment. Historical enrollments are not backfilled automatically.</p>
+        {% endif %}
+        <a href="{% url 'results:register_student' %}">Return to registration</a>
+    </div>
+</section>
+{% endblock %}

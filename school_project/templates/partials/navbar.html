@@ -26,6 +26,8 @@
             </ul>
             {% if user.is_superuser or perms.results.access_student_results %}
             <a href="{% url 'results:staff_dashboard' %}" class="btn btn--accent nav-cta">Staff Dashboard</a>
+            {% elif perms.results.register_students %}
+            <a href="{% url 'results:register_student' %}" class="btn btn--accent nav-cta">Register Student</a>
             {% else %}
             <a href="{% url 'results:staff_login' %}" class="btn btn--accent nav-cta">Staff Login</a>
             {% endif %}

@@ -115,7 +115,7 @@
                         {% for student in students %}
                         <tr>
                             <td>{{ student.full_name }}</td>
-                            <td>{{ student.admission_number }}</td>
+                            <td>{% with enrollment=enrollments_by_student|get_item:student.id %}{% if enrollment %}{{ enrollment.admission_number }}{% else %}—{% endif %}{% endwith %}</td>
                             {% with sr=session_results_by_student|get_item:student.id %}
                                 <td>{{ sr.first_term_total|default:"—" }}</td>
                                 <td>{{ sr.second_term_total|default:"—" }}</td>
@@ -152,7 +152,7 @@
                         {% for student in students %}
                         <tr>
                             <td>{{ student.full_name }}</td>
-                            <td>{{ student.admission_number }}</td>
+                            <td>{% with enrollment=enrollments_by_student|get_item:student.id %}{% if enrollment %}{{ enrollment.admission_number }}{% else %}—{% endif %}{% endwith %}</td>
                             {% for subject in subjects %}
                             <td>
                                 {% with entry=entries_by_student|get_item:student.id %}

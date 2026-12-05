@@ -11,6 +11,7 @@ import secrets
 import string
 
 from django.core.exceptions import ValidationError
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -126,11 +127,21 @@ class ClassRoom(models.Model):
 
 
 class Student(models.Model):
-    """A student record identified by the school's admission number."""
+    """A student's permanent identity; enrolments hold session-specific IDs and classes."""
 
     GENDER_CHOICES = [("M", "Male"), ("F", "Female")]
 
-    admission_number = models.CharField(max_length=20, unique=True)
+    admission_number = models.CharField(
+        max_length=20,
+        blank=True,
+        help_text="Legacy admission-number snapshot; session-specific numbers are stored in enrolments.",
+    )
+    school_student_id = models.CharField(
+        max_length=50,
+        blank=True,
+        db_index=True,
+        help_text="Optional stable identifier from the school's register workbook.",
+    )
     first_name = models.CharField(max_length=100)
     last_name = models.CharField(max_length=100)
     middle_name = models.CharField(max_length=100, blank=True)
@@ -147,6 +158,14 @@ class Student(models.Model):
         ordering = ["last_name", "first_name"]
         permissions = [
             ("access_student_results", "Can access student results dashboard"),
+            ("register_students", "Can register students and manage session enrollments"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["school_student_id"],
+                condition=~models.Q(school_student_id=""),
+                name="unique_nonblank_school_student_id",
+            ),
         ]
 
     def __str__(self):
@@ -156,6 +175,307 @@ class Student(models.Model):
     def full_name(self):
         parts = [self.last_name, self.first_name, self.middle_name]
         return " ".join(p for p in parts if p)
+
+
+class AdmissionNumberSequence(models.Model):
+    """Atomic counter scoped to one classroom in one academic session."""
+
+    academic_session = models.ForeignKey(
+        AcademicSession, on_delete=models.PROTECT, related_name="admission_sequences"
+    )
+    classroom = models.ForeignKey(
+        ClassRoom, on_delete=models.PROTECT, related_name="admission_sequences"
+    )
+    next_number = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["academic_session", "classroom"],
+                name="unique_admission_sequence_per_session_class",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.academic_session} — {self.classroom}: {self.next_number:03d}"
+
+
+class StudentEnrollment(models.Model):
+    """A student's class placement and admission number for one session."""
+
+    ENROLLMENT_TYPE_CHOICES = [
+        ("new", "New admission"),
+        ("returning", "Returning student"),
+        ("promoted", "Promoted"),
+        ("manual", "Manual placement"),
+        ("imported", "Workbook import"),
+    ]
+    STATUS_CHOICES = [
+        ("active", "Active"),
+        ("completed", "Completed"),
+        ("transferred", "Transferred"),
+        ("withdrawn", "Withdrawn"),
+    ]
+
+    student = models.ForeignKey(Student, on_delete=models.PROTECT, related_name="enrollments")
+    academic_session = models.ForeignKey(
+        AcademicSession, on_delete=models.PROTECT, related_name="enrollments"
+    )
+    classroom = models.ForeignKey(ClassRoom, on_delete=models.PROTECT, related_name="enrollments")
+    admission_number = models.CharField(max_length=32)
+    sequence = models.PositiveIntegerField(blank=True, null=True)
+    enrollment_type = models.CharField(
+        max_length=12, choices=ENROLLMENT_TYPE_CHOICES, default="new"
+    )
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="active")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="student_enrollments_created",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["academic_session__start_date", "classroom__order", "sequence", "student__last_name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student", "academic_session"],
+                name="unique_student_enrollment_per_session",
+            ),
+            models.UniqueConstraint(
+                fields=["academic_session", "classroom", "admission_number"],
+                name="unique_admission_number_per_session_class",
+            ),
+            models.UniqueConstraint(
+                fields=["academic_session", "classroom", "sequence"],
+                name="unique_admission_sequence_number_per_session_class",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.student.full_name} — {self.classroom} ({self.academic_session})"
+
+
+class EnrollmentReconciliationIssue(models.Model):
+    """Legacy placement data that requires verification before enrollment."""
+
+    student = models.ForeignKey(
+        Student, on_delete=models.PROTECT, related_name="enrollment_reconciliation_issues"
+    )
+    academic_session = models.ForeignKey(
+        AcademicSession,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="enrollment_reconciliation_issues",
+    )
+    legacy_classroom = models.ForeignKey(
+        ClassRoom, on_delete=models.SET_NULL, blank=True, null=True
+    )
+    legacy_admission_number = models.CharField(max_length=20, blank=True)
+    reason = models.TextField()
+    is_resolved = models.BooleanField(default=False)
+    verified_enrollment = models.ForeignKey(
+        "StudentEnrollment",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="reconciliation_issue",
+    )
+    resolved_at = models.DateTimeField(blank=True, null=True)
+    resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="resolved_enrollment_reconciliation_issues",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["is_resolved", "student__last_name", "student__first_name"]
+        verbose_name = "Enrollment reconciliation issue"
+        verbose_name_plural = "Enrollment reconciliation issues"
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(is_resolved=False)
+                    | (
+                        models.Q(verified_enrollment__isnull=False)
+                        & models.Q(academic_session__isnull=False)
+                        & models.Q(legacy_classroom__isnull=False)
+                        & models.Q(resolved_at__isnull=False)
+                        & models.Q(resolved_by__isnull=False)
+                    )
+                ),
+                name="resolved_issue_requires_verified_context",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.student.full_name} — {self.academic_session or 'No current session'}"
+
+    def clean(self):
+        super().clean()
+        if self.is_resolved:
+            if not self.verified_enrollment_id:
+                raise ValidationError(
+                    "A reconciliation issue can be resolved only after it is linked to a verified enrollment."
+                )
+            if not self.academic_session_id:
+                raise ValidationError(
+                    "A reconciliation issue cannot be resolved without a known academic session."
+                )
+            if not self.legacy_classroom_id:
+                raise ValidationError(
+                    "A reconciliation issue cannot be resolved without a known legacy classroom."
+                )
+            if not self.resolved_at or not self.resolved_by_id:
+                raise ValidationError(
+                    "A resolved reconciliation issue must record its resolution user and timestamp."
+                )
+            verified = self.verified_enrollment
+            if (
+                verified.student_id != self.student_id
+                or verified.academic_session_id != self.academic_session_id
+                or verified.classroom_id != self.legacy_classroom_id
+            ):
+                raise ValidationError(
+                    "The verified enrollment must match the issue's student, academic session, and legacy classroom."
+                )
+            if (
+                self.legacy_admission_number
+                and self.legacy_admission_number.strip().upper()
+                != verified.admission_number.strip().upper()
+            ):
+                raise ValidationError(
+                    "The verified enrollment must match the issue's legacy admission number."
+                )
+
+    def save(self, *args, **kwargs):
+        if self.is_resolved:
+            if not self.verified_enrollment_id:
+                raise ValidationError(
+                    "A reconciliation issue can be resolved only after it is linked to a verified enrollment."
+                )
+            if not self.academic_session_id:
+                raise ValidationError(
+                    "A reconciliation issue cannot be resolved without a known academic session."
+                )
+            if not self.legacy_classroom_id:
+                raise ValidationError(
+                    "A reconciliation issue cannot be resolved without a known legacy classroom."
+                )
+            if not self.resolved_at or not self.resolved_by_id:
+                raise ValidationError(
+                    "A resolved reconciliation issue must record its resolution user and timestamp."
+                )
+            verified = self.verified_enrollment
+            if (
+                verified.student_id != self.student_id
+                or verified.academic_session_id != self.academic_session_id
+                or verified.classroom_id != self.legacy_classroom_id
+            ):
+                raise ValidationError(
+                    "The verified enrollment must match the issue's student, academic session, and legacy classroom."
+                )
+            if (
+                self.legacy_admission_number
+                and self.legacy_admission_number.strip().upper()
+                != verified.admission_number.strip().upper()
+            ):
+                raise ValidationError(
+                    "The verified enrollment must match the issue's legacy admission number."
+                )
+        super().save(*args, **kwargs)
+
+
+class EnrollmentSubjectOffering(models.Model):
+    """Subject-offering status frozen for one student's session enrollment."""
+
+    STATUS_CHOICES = [
+        ("offered", "Offered"),
+        ("not_offered", "Not Offered"),
+    ]
+
+    enrollment = models.ForeignKey(
+        StudentEnrollment,
+        on_delete=models.CASCADE,
+        related_name="subject_offerings",
+    )
+    subject = models.ForeignKey(
+        "academics.Subject",
+        on_delete=models.PROTECT,
+        related_name="enrollment_offerings",
+    )
+    status = models.CharField(
+        max_length=12,
+        choices=STATUS_CHOICES,
+        default="offered",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["subject__level", "subject__track", "subject__name"]
+        constraints = [
+                models.UniqueConstraint(
+                    fields=["enrollment", "subject"],
+                    name="unique_subject_offering_per_enrollment",
+                ),
+        ]
+
+    def __str__(self):
+        return f"{self.enrollment.student.full_name} — {self.subject.name}: {self.get_status_display()}"
+
+    def clean(self):
+        super().clean()
+        classroom = self.enrollment.classroom
+        level = "junior" if classroom.level.lower().startswith("jss") else "senior"
+        if self.subject.level != level:
+            raise ValidationError(
+                "A subject must match the student's Junior or Senior class level."
+            )
+        arm = classroom.arm.strip().upper()
+        subject_name = self.subject.name
+        if level == "junior":
+            allowed = {
+                "Agricultural Science", "Basic Technology", "Business Studies",
+                "C.C.A", "C.R.S", "Catholic Social Teaching",
+                "Digital Technologies", "English Studies", "History",
+                "Home Economics", "Intermediate Science",
+                "Literature-in-English", "Mathematics", "P.H.E",
+                "Citizenship & Social Studies", "Technical Drawing",
+            }
+            if subject_name not in allowed:
+                raise ValidationError("This subject is not in the approved JSS catalogue.")
+        elif arm == "A":
+            allowed = {
+                "English Studies", "Mathematics", "Biology", "Chemistry",
+                "Physics", "Agricultural Science", "Digital Technology",
+                "Citizenship & Heritage Studies", "C.R.S", "Geography",
+                "Health Science", "Livestock Farming", "Catholic Social Teaching",
+            }
+            if subject_name not in allowed:
+                raise ValidationError("This subject is not in the approved SS Science catalogue.")
+        elif arm == "B":
+            allowed = {
+                "English Studies", "Mathematics", "Economics", "Government",
+                "C.R.S", "Literature", "Commerce", "Financial Accounting",
+                "History", "Livestock Farming", "Digital Technology",
+                "Citizenship & Heritage Studies", "Catholic Social Teaching",
+                "Marketing",
+            }
+            if subject_name not in allowed:
+                raise ValidationError("This subject is not in the approved SS Humanities catalogue.")
+        else:
+            raise ValidationError("Senior Secondary arm C has no approved subject catalogue.")
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
 
 
 # ==============================================================================
@@ -275,6 +595,41 @@ class ResultEntry(models.Model):
             raise ValidationError({"ca_score": "CA score cannot exceed 30."})
         if self.exam_score is not None and self.exam_score > 70:
             raise ValidationError({"exam_score": "Exam score cannot exceed 70."})
+        if self.student_id and self.term_id:
+            published = TermResult.objects.filter(
+                student_id=self.student_id,
+                term_id=self.term_id,
+                is_published=True,
+            ).exists()
+            if published:
+                raise ValidationError(
+                    "Published term results cannot be modified without an authorized reopening workflow."
+                )
+            enrollment = StudentEnrollment.objects.filter(
+                student_id=self.student_id,
+                academic_session_id=self.term.session_id,
+            ).first()
+            if enrollment is not None:
+                offerings_exist = EnrollmentSubjectOffering.objects.filter(
+                    enrollment=enrollment
+                ).exists()
+                if offerings_exist:
+                    offering = EnrollmentSubjectOffering.objects.filter(
+                        enrollment=enrollment,
+                        subject_id=self.subject_id,
+                    ).first()
+                    if offering is None:
+                        raise ValidationError(
+                            {"subject": "This subject is not offered by the student's session enrollment."}
+                        )
+                    if offering.status != "offered":
+                        raise ValidationError(
+                            {"subject": "This subject is marked Not Offered for the student's session enrollment."}
+                        )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
 
     @property
     def total_score(self):
@@ -324,6 +679,10 @@ class TermResult(models.Model):
     is_blocked = models.BooleanField(
         default=False,
         help_text="Withholds this result from IT dashboard print actions (e.g. a fees hold).",
+    )
+    is_incomplete = models.BooleanField(
+        default=False,
+        help_text="Offered subjects are missing scores; result is not complete.",
     )
 
     generated_at = models.DateTimeField(auto_now=True)
@@ -452,6 +811,9 @@ class SessionResult(models.Model):
     record of what was decided — recomputing it silently from possibly
     incomplete TermResult data could disagree with what was actually
     published to parents and staff at the time.
+
+    IT printing is allowed only after administrative publication. This model
+    has no separate blocked flag, so its print gate is is_published.
     """
 
     PROMOTION_CHOICES = [

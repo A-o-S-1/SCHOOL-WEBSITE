@@ -192,7 +192,6 @@ class Command(BaseCommand):
                     student=student, term=term, skill=skill, defaults={"rating": rating}
                 )
 
-        # Recalculate positions/averages using the same shared logic the
-        # admin action and CSV upload use — also fills in per-subject
-        # position/class-average, which this seed script never computed before.
+        # Recalculate positions/averages using the shared admin/result
+        # calculation logic, filling in per-subject position and class-average.
         services.recalculate_positions_for_term(term)

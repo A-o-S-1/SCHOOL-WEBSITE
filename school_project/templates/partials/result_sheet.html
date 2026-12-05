@@ -15,11 +15,11 @@
                     <th>Current Term</th><td>{{ term_result.term.get_name_display }}</td>
                 </tr>
                 <tr>
-                    <th>Class</th><td>{{ student.current_class }}</td>
+                    <th>Class</th><td>{% if enrollment %}{{ enrollment.classroom }}{% else %}—{% endif %}</td>
                     <th>Academic Session</th><td>{{ term_result.term.session }}</td>
                 </tr>
                 <tr>
-                    <th>Admission Number</th><td>{{ student.admission_number }}</td>
+                    <th>Admission Number</th><td>{% if enrollment %}{{ enrollment.admission_number }}{% else %}—{% endif %}</td>
                     <th>Next Resumption Date</th><td>{{ term_result.term.next_term_begins|default:"—" }}</td>
                 </tr>
                 <tr>

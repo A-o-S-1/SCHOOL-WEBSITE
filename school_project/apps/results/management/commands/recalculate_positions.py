@@ -1,7 +1,7 @@
 """
 Recalculates per-subject positions/class-averages and per-class overall
 position for one term (or every term, if none is specified). Same logic
-used by the admin action and the CSV upload — see apps/results/services.py.
+is used by the admin action and management command — see apps/results/services.py.
 
 Usage:
     python manage.py recalculate_positions              # every term

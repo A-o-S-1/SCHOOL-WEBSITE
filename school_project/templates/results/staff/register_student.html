@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+
+{% block title %}Register Student — {{ school_info.school_name }}{% endblock %}
+
+{% block content %}
+<section class="page-hero no-print">
+    <div class="container">
+        <p class="eyebrow">IT Staff Portal</p>
+        <h1>Register Student</h1>
+        <p class="page-hero__lede">Create a new permanent student record or place an existing student into a new session.</p>
+    </div>
+</section>
+
+<section class="section no-print">
+    <div class="container container--narrow">
+        {% if enrollment %}
+        <div class="alert alert--success" role="status">
+            <h2>Enrollment created</h2>
+            <p>{{ enrollment.student.full_name }} is enrolled in {{ enrollment.classroom }} for {{ enrollment.academic_session }}.</p>
+            <p>Admission number: <strong>{{ enrollment.admission_number }}</strong></p>
+            {% if subject_offerings %}
+            <p><strong>Subject allocation:</strong></p>
+            <ul>
+                {% for offering in subject_offerings %}
+                <li>{{ offering.subject.name }} — {{ offering.get_status_display }}</li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+            {% if enrollment %}
+            <a href="{% url 'results:enrollment_subjects' enrollment.pk %}">Adjust individual subjects</a>
+            {% endif %}
+            <a href="{% url 'results:staff_dashboard' %}?session={{ enrollment.academic_session_id }}&amp;classroom={{ enrollment.classroom_id }}">Return to dashboard</a>
+        </div>
+        {% endif %}
+
+        {% if form.non_field_errors %}
+            {% for error in form.non_field_errors %}<p class="alert alert--error" role="alert">{{ error }}</p>{% endfor %}
+        {% endif %}
+
+        <form method="post" class="site-form">
+            {% csrf_token %}
+            {% include "partials/form_field.html" with field=form.academic_session %}
+            {% include "partials/form_field.html" with field=form.classroom %}
+            {% include "partials/form_field.html" with field=form.student %}
+            {% include "partials/form_field.html" with field=form.enrollment_type %}
+            <fieldset>
+                <legend>New student details (required when no existing student is selected)</legend>
+                {% include "partials/form_field.html" with field=form.school_student_id %}
+                {% include "partials/form_field.html" with field=form.first_name %}
+                {% include "partials/form_field.html" with field=form.middle_name %}
+                {% include "partials/form_field.html" with field=form.last_name %}
+                {% include "partials/form_field.html" with field=form.gender %}
+                {% include "partials/form_field.html" with field=form.date_of_birth %}
+                {% include "partials/form_field.html" with field=form.guardian_name %}
+                {% include "partials/form_field.html" with field=form.guardian_phone %}
+            </fieldset>
+            <button type="submit" class="btn btn--accent">Create Enrollment</button>
+            <a href="{% url 'results:staff_dashboard' %}" class="btn btn--outline-dark">Cancel</a>
+        </form>
+    </div>
+</section>
+{% endblock %}

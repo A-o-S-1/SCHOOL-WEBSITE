@@ -1,15 +1,26 @@
 """
 Shared result-calculation logic.
 
-Pulled into its own module because it's called from three places that must
-stay consistent: the CSV bulk upload, the TermResult admin action, and the
-`recalculate_positions` management command. Keeping the ranking rules in
+Pulled into its own module because it is called from result administration
+and the `recalculate_positions` management command. Keeping the ranking rules in
 one place means a future change to how ties are handled, for example,
 only has to happen once.
 """
 import re
 
-from .models import ClassRoom, ResultEntry, TermResult
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.utils import timezone
+
+from .models import (
+    AdmissionNumberSequence,
+    ClassRoom,
+    EnrollmentSubjectOffering,
+    ResultEntry,
+    Student,
+    StudentEnrollment,
+    TermResult,
+)
 
 
 def normalize_subject_text(text):
@@ -53,6 +64,59 @@ SUBJECT_HEADER_ALIASES = {
     "CHEMISTRY": "Chemistry",
     "BIOLOGY": "Biology",
 }
+
+
+JUNIOR_PHASE2_SUBJECTS = [
+    "Agricultural Science",
+    "Basic Technology",
+    "Business Studies",
+    "C.C.A",
+    "C.R.S",
+    "Catholic Social Teaching",
+    "Digital Technologies",
+    "English Studies",
+    "History",
+    "Home Economics",
+    "Intermediate Science",
+    "Literature-in-English",
+    "Mathematics",
+    "P.H.E",
+    "Citizenship & Social Studies",
+    "Technical Drawing",
+]
+
+SCIENCE_PHASE2_SUBJECTS = [
+    "English Studies",
+    "Mathematics",
+    "Biology",
+    "Chemistry",
+    "Physics",
+    "Agricultural Science",
+    "Digital Technology",
+    "Citizenship & Heritage Studies",
+    "C.R.S",
+    "Geography",
+    "Health Science",
+    "Livestock Farming",
+    "Catholic Social Teaching",
+]
+
+HUMANITIES_PHASE2_SUBJECTS = [
+    "English Studies",
+    "Mathematics",
+    "Economics",
+    "Government",
+    "C.R.S",
+    "Literature",
+    "Commerce",
+    "Financial Accounting",
+    "History",
+    "Livestock Farming",
+    "Digital Technology",
+    "Citizenship & Heritage Studies",
+    "Catholic Social Teaching",
+    "Marketing",
+]
 
 
 def resolve_subject(header_text, level):
@@ -103,6 +167,238 @@ def classroom_code_to_name(code):
     return f"SS{grade}{arm}", "senior"
 
 
+def classroom_name_to_code(classroom):
+    """Convert a stored class (for example JSS1A) to its admission code J1A."""
+    match = re.fullmatch(r"(jss|ss)([1-3])", classroom.level.lower())
+    if not match:
+        raise ValidationError(f"Unsupported classroom level: {classroom.level}")
+    prefix = "J" if match.group(1) == "jss" else "S"
+    arm = classroom.arm.strip().upper()
+    if not re.fullmatch(r"[A-Z]", arm):
+        raise ValidationError(f"Unsupported classroom arm: {classroom.arm}")
+    return f"{prefix}{match.group(2)}{arm}"
+
+
+def phase2_subject_names_for_classroom(classroom):
+    """Return the exact Phase 2 catalogue names for a supported class/arm."""
+    level = classroom.level.lower()
+    arm = classroom.arm.strip().upper()
+    if level.startswith("jss"):
+        return JUNIOR_PHASE2_SUBJECTS
+    if level.startswith("ss") and arm == "A":
+        return SCIENCE_PHASE2_SUBJECTS
+    if level.startswith("ss") and arm == "B":
+        return HUMANITIES_PHASE2_SUBJECTS
+    if level.startswith("ss") and arm == "C":
+        raise ValidationError(
+            "Senior Secondary arm C is not yet configured; subject allocation is not allowed."
+        )
+    raise ValidationError(
+        f"Unsupported subject allocation for classroom {classroom.name}."
+    )
+
+
+@transaction.atomic
+def allocate_enrollment_subjects(enrollment):
+    """Allocate subjects once for an enrollment and never rewrite existing rows."""
+    from apps.academics.models import Subject
+    from .models import EnrollmentSubjectOffering
+
+    existing = EnrollmentSubjectOffering.objects.filter(
+        enrollment=enrollment
+    ).exists()
+    if existing:
+        return list(
+            EnrollmentSubjectOffering.objects.filter(
+                enrollment=enrollment
+            ).select_related("subject")
+        )
+
+    names = phase2_subject_names_for_classroom(enrollment.classroom)
+    level = "junior" if enrollment.classroom.level.lower().startswith("jss") else "senior"
+    subjects = list(
+        Subject.objects.filter(
+            name__in=names,
+            level=level,
+        ).distinct()
+    )
+    found_names = {subject.name for subject in subjects}
+    missing = [name for name in names if name not in found_names]
+    if missing:
+        raise ValidationError(
+            "The subject catalogue is incomplete. Missing: " + ", ".join(missing)
+        )
+
+    by_name = {subject.name: subject for subject in subjects}
+    offerings = [
+        EnrollmentSubjectOffering(
+            enrollment=enrollment,
+            subject=by_name[name],
+            status="offered",
+        )
+        for name in names
+    ]
+    EnrollmentSubjectOffering.objects.bulk_create(
+        offerings,
+        ignore_conflicts=True,
+    )
+    return list(
+        EnrollmentSubjectOffering.objects.filter(
+            enrollment=enrollment
+        ).select_related("subject")
+    )
+
+
+def _sequence_from_admission_number(admission_number, class_code):
+    match = re.fullmatch(rf"MDS{re.escape(class_code)}(\d{{3}})", admission_number.upper())
+    return int(match.group(1)) if match else None
+
+
+@transaction.atomic
+def create_student_enrollment(
+    student,
+    academic_session,
+    classroom,
+    *,
+    enrollment_type="new",
+    created_by=None,
+    admission_number=None,
+):
+    """Create one immutable session placement and reserve its class sequence."""
+    Student.objects.select_for_update().get(pk=student.pk)
+    existing = StudentEnrollment.objects.select_for_update().filter(
+        student=student, academic_session=academic_session
+    ).first()
+    if existing:
+        if existing.classroom_id != classroom.id:
+            raise ValidationError(
+                "This student already has an enrollment in this academic session. "
+                "Use an explicit correction workflow to change placement."
+            )
+        if admission_number and existing.admission_number != admission_number:
+            raise ValidationError(
+                "This student already has an admission number for this session; it will not be changed."
+            )
+        return existing, False
+
+    class_code = classroom_name_to_code(classroom)
+    sequence_state, _ = AdmissionNumberSequence.objects.get_or_create(
+        academic_session=academic_session,
+        classroom=classroom,
+    )
+    sequence_state = AdmissionNumberSequence.objects.select_for_update().get(pk=sequence_state.pk)
+
+    if admission_number:
+        admission_number = admission_number.strip().upper()
+        sequence = _sequence_from_admission_number(admission_number, class_code)
+        if sequence is None:
+            raise ValidationError(
+                f"Admission number '{admission_number}' does not match class code {class_code}."
+            )
+        if sequence == 0:
+            raise ValidationError("Admission number sequence must start at 001.")
+        if sequence != sequence_state.next_number:
+            raise ValidationError(
+                f"Admission number sequence {sequence:03d} conflicts with the next available "
+                f"number {sequence_state.next_number:03d} for {classroom.name} in "
+                f"{academic_session.label}. Use the next available number or reconcile the conflict."
+            )
+        if StudentEnrollment.objects.filter(
+            academic_session=academic_session,
+            classroom=classroom,
+            admission_number=admission_number,
+        ).exists():
+            raise ValidationError("That admission number is already assigned in this session and class.")
+        if sequence is not None and StudentEnrollment.objects.filter(
+            academic_session=academic_session,
+            classroom=classroom,
+            sequence=sequence,
+        ).exists():
+            raise ValidationError(
+                f"Admission-number sequence {sequence:03d} is already reserved in this session and class."
+            )
+        if sequence is not None and sequence >= sequence_state.next_number:
+            sequence_state.next_number = sequence + 1
+            sequence_state.save(update_fields=["next_number"])
+    else:
+        sequence = sequence_state.next_number
+        if sequence > 999:
+            raise ValidationError(
+                f"Admission-number sequence for {classroom.name} in {academic_session.label} is full (001–999)."
+            )
+        admission_number = f"MDS{class_code}{sequence:03d}"
+        while StudentEnrollment.objects.filter(
+            academic_session=academic_session,
+            classroom=classroom,
+            admission_number=admission_number,
+        ).exists():
+            sequence += 1
+            if sequence > 999:
+                raise ValidationError(
+                    f"Admission-number sequence for {classroom.name} in {academic_session.label} is full (001–999)."
+                )
+            admission_number = f"MDS{class_code}{sequence:03d}"
+        sequence_state.next_number = sequence + 1
+        sequence_state.save(update_fields=["next_number"])
+
+    enrollment = StudentEnrollment.objects.create(
+        student=student,
+        academic_session=academic_session,
+        classroom=classroom,
+        admission_number=admission_number,
+        sequence=sequence,
+        enrollment_type=enrollment_type,
+        created_by=created_by,
+    )
+
+    return enrollment, True
+
+
+def reconcile_enrollment_issue(enrollment, resolved_by=None):
+    """Link a verified session enrollment to its reconciliation issue and
+    record the actor and resolution time. It never creates or guesses an
+    enrollment for an unresolved issue."""
+    if not enrollment:
+        return
+    from .models import EnrollmentReconciliationIssue
+
+    if resolved_by is None:
+        return
+
+    issues = EnrollmentReconciliationIssue.objects.filter(
+        student=enrollment.student,
+        is_resolved=False,
+    ).select_related(
+        "academic_session",
+        "legacy_classroom",
+    )
+    for issue in issues:
+        if issue.academic_session_id is None:
+            continue
+        if issue.academic_session_id != enrollment.academic_session_id:
+            continue
+        if issue.legacy_classroom_id is None:
+            continue
+        if issue.legacy_classroom_id != enrollment.classroom_id:
+            continue
+        if (
+            issue.legacy_admission_number
+            and issue.legacy_admission_number.strip().upper()
+            != enrollment.admission_number.strip().upper()
+        ):
+            continue
+        issue.verified_enrollment = enrollment
+        issue.is_resolved = True
+        issue.resolved_at = timezone.now()
+        issue.resolved_by = resolved_by
+        issue.save(update_fields=[
+            "verified_enrollment",
+            "is_resolved",
+            "resolved_at",
+            "resolved_by",
+        ])
+
+
 def ordinal(n):
     """1 -> '1st', 2 -> '2nd', 3 -> '3rd', 11 -> '11th', ..."""
     if 11 <= n % 100 <= 13:
@@ -112,19 +408,64 @@ def ordinal(n):
     return f"{n}{suffix}"
 
 
+def eligible_result_entries(student, term):
+    """Return only entries allowed by session offerings.
+
+    Enrollments without any Phase 2 offering records are legacy records.
+    They keep their historical result behavior until an offering workflow
+    explicitly creates and reconciles those offerings.
+    """
+    entries = ResultEntry.objects.filter(student=student, term=term)
+    enrollment = StudentEnrollment.objects.filter(
+        student=student,
+        academic_session=term.session,
+    ).first()
+    if enrollment is None:
+        return entries
+    offerings_exist = EnrollmentSubjectOffering.objects.filter(
+        enrollment=enrollment
+    ).exists()
+    if not offerings_exist:
+        return entries
+    offered_subject_ids = EnrollmentSubjectOffering.objects.filter(
+        enrollment=enrollment,
+        status="offered",
+    ).values_list("subject_id", flat=True)
+    return entries.filter(subject_id__in=offered_subject_ids)
+
+
 def recalculate_term_result_totals(student, term):
     """Recompute one student's term summary with a single score query."""
     from django.db.models import Sum, Count
 
-    aggregate = ResultEntry.objects.filter(student=student, term=term).aggregate(
+    aggregate = eligible_result_entries(student, term).aggregate(
         total=Sum("ca_score") + Sum("exam_score"), count=Count("id")
     )
     count = aggregate["count"] or 0
     total = aggregate["total"] or 0
-    term_result, _ = TermResult.objects.get_or_create(student=student, term=term)
+    term_result, created = TermResult.objects.get_or_create(student=student, term=term)
+    if term_result.is_published:
+        return term_result
+
+    enrollment = StudentEnrollment.objects.filter(
+        student=student,
+        academic_session=term.session,
+    ).first()
+    is_incomplete = False
+    if enrollment is not None:
+        offered_count = EnrollmentSubjectOffering.objects.filter(
+            enrollment=enrollment,
+            status="offered",
+        ).count()
+        if offered_count:
+            is_incomplete = count < offered_count
+
     term_result.overall_total = total
-    term_result.average = round(total / count, 1) if count else None
-    term_result.save(update_fields=["overall_total", "average"])
+    term_result.average = None if is_incomplete else (
+        round(total / count, 1) if count else None
+    )
+    term_result.is_incomplete = is_incomplete
+    term_result.save(update_fields=["overall_total", "average", "is_incomplete"])
     return term_result
 
 
@@ -133,16 +474,34 @@ def recalculate_positions_for_term(term):
     entries_updated = 0
     term_results_updated = 0
 
-    classrooms = ClassRoom.objects.prefetch_related("students").all()
+    classrooms = ClassRoom.objects.all()
     for classroom in classrooms:
-        student_ids = list(classroom.students.filter(is_active=True).values_list("id", flat=True))
+        student_ids = list(
+            StudentEnrollment.objects.filter(
+                academic_session=term.session,
+                classroom=classroom,
+                student__is_active=True,
+            ).values_list("student_id", flat=True)
+        )
         if not student_ids:
             continue
 
-        entries = list(
-            ResultEntry.objects.filter(term=term, student_id__in=student_ids)
-            .select_related("subject")
-        )
+        enrollment_by_student = {}
+        for student_id in student_ids:
+            enrollment = StudentEnrollment.objects.filter(
+                student_id=student_id,
+                academic_session=term.session,
+                classroom=classroom,
+            ).first()
+            enrollment_by_student[student_id] = enrollment
+
+        entries = []
+        for student_id in student_ids:
+            student = Student.objects.filter(pk=student_id).first()
+            if student:
+                entries.extend(
+                    eligible_result_entries(student, term).select_related("subject")
+                )
         by_subject = {}
         for entry in entries:
             by_subject.setdefault(entry.subject_id, []).append(entry)

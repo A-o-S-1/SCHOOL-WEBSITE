@@ -1,26 +1,30 @@
+from functools import wraps
 import csv
 import io
-from functools import wraps
+import secrets
+import datetime
+import hashlib
+import json
 
-import openpyxl
 from django.contrib.auth.views import LoginView, LogoutView, redirect_to_login
-from django.contrib.admin.views.decorators import staff_member_required
+from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.generic import TemplateView
+from django.http import HttpResponse
 
 from . import services
 from .forms import (
     MasterSheetForm,
     PromotionResultForm,
-    ScoreCSVUploadForm,
     StaffDashboardFilterForm,
-    WorkbookUploadForm,
+    StudentEnrollmentForm,
+    StudentCSVRegistrationForm,
 )
 from .models import (
     AcademicSession,
@@ -29,12 +33,29 @@ from .models import (
     PsychomotorRating,
     SessionResult,
     Student,
+    StudentEnrollment,
+    EnrollmentSubjectOffering,
     Term,
     TermResult,
 )
 from apps.academics.models import Subject
 
 IT_STAFF_PERMISSION = "results.access_student_results"
+
+
+def _session_class_roster(academic_session, classroom):
+    enrollments = list(
+        StudentEnrollment.objects.filter(
+            academic_session=academic_session,
+            classroom=classroom,
+            student__is_active=True,
+        ).select_related("student", "classroom").order_by(
+            "student__last_name", "student__first_name"
+        )
+    )
+    if enrollments or StudentEnrollment.objects.filter(academic_session=academic_session).exists():
+        return [(enrollment.student, enrollment) for enrollment in enrollments]
+    return []
 
 
 def it_staff_required(view_func):
@@ -53,6 +74,24 @@ def it_staff_required(view_func):
     return wrapped
 
 
+def registrar_required(view_func):
+    @wraps(view_func)
+    def wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(
+                request.get_full_path(), login_url=reverse("results:staff_login")
+            )
+        if request.user.is_active and (
+            request.user.is_superuser
+            or request.user.has_perm(IT_STAFF_PERMISSION)
+            or request.user.has_perm("results.register_students")
+        ):
+            return view_func(request, *args, **kwargs)
+        return redirect("results:access_denied")
+
+    return wrapped
+
+
 class StaffLoginView(LoginView):
     template_name = "results/staff/login.html"
     redirect_authenticated_user = True
@@ -62,6 +101,8 @@ class StaffLoginView(LoginView):
             self.request.user.is_superuser or self.request.user.has_perm(IT_STAFF_PERMISSION)
         ):
             return self.get_redirect_url() or reverse("results:staff_dashboard")
+        if self.request.user.is_active and self.request.user.has_perm("results.register_students"):
+            return reverse("results:register_student")
         return reverse("results:access_denied")
 
 
@@ -94,30 +135,64 @@ class StaffDashboardView(View):
             filters_valid = True
             filters = initial
 
-        students = Student.objects.filter(is_active=True).select_related("current_class")
+        selected_term_id = filters.get("term")
+        selected_term = Term.objects.filter(pk=selected_term_id).select_related("session").first() if selected_term_id else None
+        selected_session_id = filters.get("session") or (
+            selected_term.session_id if selected_term else None
+        )
+        selected_session = AcademicSession.objects.filter(pk=selected_session_id).first() if selected_session_id else None
+        selected_classroom_id = filters.get("classroom")
+
+        enrollment_queryset = StudentEnrollment.objects.filter(
+            academic_session_id=selected_session_id,
+            student__is_active=True,
+        ) if selected_session_id else StudentEnrollment.objects.none()
+        if selected_classroom_id:
+            enrollment_queryset = enrollment_queryset.filter(classroom_id=selected_classroom_id)
+
+        session_has_enrollments = bool(
+            selected_session_id
+            and StudentEnrollment.objects.filter(academic_session_id=selected_session_id).exists()
+        )
+        if session_has_enrollments:
+            students = Student.objects.filter(
+                is_active=True,
+                enrollments__in=enrollment_queryset,
+            ).select_related("current_class").distinct()
+        else:
+            students = Student.objects.none()
+
         search = filters.get("search", "")
         if search:
-            students = students.filter(
+            search_filter = (
                 Q(first_name__icontains=search)
                 | Q(middle_name__icontains=search)
                 | Q(last_name__icontains=search)
                 | Q(admission_number__icontains=search)
             )
-        if filters.get("classroom"):
-            students = students.filter(current_class_id=filters["classroom"])
+            if selected_session_id:
+                search_filter |= Q(
+                    enrollments__academic_session_id=selected_session_id,
+                    enrollments__admission_number__icontains=search,
+                )
+            students = students.filter(search_filter).distinct()
 
-        selected_term_id = filters.get("term")
-        selected_term = Term.objects.filter(pk=selected_term_id).first() if selected_term_id else None
         result_queryset = TermResult.objects.none()
         if selected_term:
             result_queryset = TermResult.objects.filter(term=selected_term).select_related("term")
 
         students = students.prefetch_related(
-            Prefetch("term_results", queryset=result_queryset, to_attr="dashboard_term_results")
+            Prefetch("term_results", queryset=result_queryset, to_attr="dashboard_term_results"),
+            Prefetch(
+                "enrollments",
+                queryset=enrollment_queryset.select_related("classroom"),
+                to_attr="dashboard_enrollments",
+            ),
         ).order_by("last_name", "first_name")
         page = Paginator(students, 30).get_page(request.GET.get("page"))
         for student in page.object_list:
             student.dashboard_result = next(iter(student.dashboard_term_results), None)
+            student.dashboard_enrollment = next(iter(student.dashboard_enrollments), None)
 
         return render(request, self.template_name, {
             "form": form,
@@ -125,8 +200,8 @@ class StaffDashboardView(View):
             "students_page": page,
             "selected_term": selected_term,
             "selected_term_id": selected_term.pk if selected_term else "",
-            "selected_session_id": filters.get("session", ""),
-            "selected_classroom_id": filters.get("classroom", ""),
+            "selected_session_id": selected_session.pk if selected_session else "",
+            "selected_classroom_id": selected_classroom_id or "",
             "active_student_count": Student.objects.filter(is_active=True).count(),
             "class_count": ClassRoom.objects.count(),
             "session_count": AcademicSession.objects.count(),
@@ -135,118 +210,510 @@ class StaffDashboardView(View):
         })
 
 
-# ==============================================================================
-# Staff-only tools: CSV score upload, position recalculation, master sheets
-# ==============================================================================
-@method_decorator(staff_member_required, name="dispatch")
-class ScoreUploadView(View):
-    """
-    Bulk score upload for a whole class/term at once from a CSV file,
-    rather than entering each ResultEntry one at a time in the admin.
-
-    Gated with @staff_member_required (Django's built-in admin-login check)
-    rather than building separate authentication — this reuses the same
-    login every other admin action already requires.
-    """
-    template_name = "results/staff/upload_scores.html"
+@method_decorator(registrar_required, name="dispatch")
+class StaffStudentRegistrationView(View):
+    template_name = "results/staff/register_student.html"
 
     def get(self, request):
-        return render(request, self.template_name, {"form": ScoreCSVUploadForm()})
+        enrollment = None
+        enrollment_id = request.GET.get("created")
+        if enrollment_id:
+            enrollment = get_object_or_404(
+                StudentEnrollment.objects.select_related("student", "classroom", "academic_session"),
+                pk=enrollment_id,
+            )
+        subject_offerings = (
+            enrollment.subject_offerings.select_related("subject").all()
+            if enrollment
+            else []
+        )
+        return render(request, self.template_name, {
+            "form": StudentEnrollmentForm(),
+            "enrollment": enrollment,
+            "subject_offerings": subject_offerings,
+        })
 
     def post(self, request):
-        form = ScoreCSVUploadForm(request.POST, request.FILES)
+        form = StudentEnrollmentForm(request.POST)
         if not form.is_valid():
             return render(request, self.template_name, {"form": form})
 
-        term = Term.objects.get(pk=form.cleaned_data["term"])
-        csv_file = form.cleaned_data["csv_file"]
+        session = get_object_or_404(AcademicSession, pk=form.cleaned_data["academic_session"])
+        classroom = get_object_or_404(ClassRoom, pk=form.cleaned_data["classroom"])
+        existing_student = form.cleaned_data.get("student")
 
-        decoded = csv_file.read().decode("utf-8-sig")
-        reader = csv.DictReader(io.StringIO(decoded))
+        try:
+            with transaction.atomic():
+                if existing_student:
+                    student = existing_student
+                    supplied_school_id = form.cleaned_data.get("school_student_id", "").strip().upper()
+                    if supplied_school_id and not student.school_student_id:
+                        student.school_student_id = supplied_school_id
+                        student.save(update_fields=["school_student_id"])
+                else:
+                    student = Student.objects.create(
+                        admission_number="",
+                        school_student_id=form.cleaned_data["school_student_id"].strip().upper(),
+                        first_name=form.cleaned_data["first_name"].strip(),
+                        middle_name=form.cleaned_data["middle_name"].strip(),
+                        last_name=form.cleaned_data["last_name"].strip(),
+                        gender=form.cleaned_data["gender"],
+                        date_of_birth=form.cleaned_data["date_of_birth"],
+                        guardian_name=form.cleaned_data["guardian_name"].strip(),
+                        guardian_phone=form.cleaned_data["guardian_phone"].strip(),
+                    )
 
-        created, updated, errors = 0, 0, []
-        touched_students = set()
-
-        required_columns = {"admission_number", "subject", "ca_score", "exam_score"}
-        if not required_columns.issubset(set(reader.fieldnames or [])):
-            errors.append(
-                f"CSV header must include: {', '.join(sorted(required_columns))}. "
-                f"Found: {', '.join(reader.fieldnames or []) or '(empty file)'}"
-            )
-            return render(request, self.template_name, {"form": form, "errors": errors})
-
-        for row_number, row in enumerate(reader, start=2):  # row 1 is the header
-            admission_number = (row.get("admission_number") or "").strip()
-            subject_name = (row.get("subject") or "").strip()
-
-            student = Student.objects.filter(admission_number__iexact=admission_number).first()
+                has_prior_enrollment = StudentEnrollment.objects.filter(student=student).exists()
+                enrollment, _ = services.create_student_enrollment(
+                    student,
+                    session,
+                    classroom,
+                    enrollment_type=form.cleaned_data["enrollment_type"],
+                    created_by=request.user,
+                )
+                subject_offerings = services.allocate_enrollment_subjects(enrollment)
+                services.reconcile_enrollment_issue(enrollment, resolved_by=request.user)
+                if not has_prior_enrollment:
+                    student.current_class = classroom
+                    student.admission_number = enrollment.admission_number
+                    student.save(update_fields=["current_class", "admission_number"])
+        except ValidationError as exc:
+            form.add_error(None, exc.messages)
+            return render(request, self.template_name, {"form": form})
+        except IntegrityError:
+            student = form.cleaned_data.get("student")
             if not student:
-                errors.append(f"Row {row_number}: no student with admission number '{admission_number}'.")
+                student = Student.objects.filter(
+                    school_student_id=form.cleaned_data["school_student_id"].strip().upper()
+                ).first()
+            enrollment = StudentEnrollment.objects.filter(
+                student=student, academic_session=session
+            ).first() if student else None
+            if enrollment and enrollment.classroom_id == classroom.pk:
+                return redirect(f"{reverse('results:register_student')}?created={enrollment.pk}")
+            form.add_error(
+                None,
+                "A concurrent registration used this Student ID or session placement. "
+                "Refresh the page and review the existing student record.",
+            )
+            return render(request, self.template_name, {"form": form})
+
+        return redirect(f"{reverse('results:register_student')}?created={enrollment.pk}")
+
+
+@method_decorator(registrar_required, name="dispatch")
+class EnrollmentSubjectOfferingView(View):
+    template_name = "results/staff/enrollment_subjects.html"
+
+    def get(self, request, enrollment_id):
+        enrollment = get_object_or_404(
+            StudentEnrollment.objects.select_related(
+                "student", "academic_session", "classroom"
+            ),
+            pk=enrollment_id,
+        )
+        offerings = list(
+            EnrollmentSubjectOffering.objects.filter(
+                enrollment=enrollment
+            ).select_related("subject")
+        )
+        return render(request, self.template_name, {
+            "enrollment": enrollment,
+            "offerings": offerings,
+        })
+
+    def post(self, request, enrollment_id):
+        enrollment = get_object_or_404(
+            StudentEnrollment,
+            pk=enrollment_id,
+        )
+        offerings = EnrollmentSubjectOffering.objects.filter(
+            enrollment=enrollment
+        ).select_related("subject")
+        for offering in offerings:
+            status = request.POST.get(f"offering_{offering.pk}")
+            if status not in {"offered", "not_offered"}:
                 continue
+            if offering.status != status:
+                offering.status = status
+                offering.save(update_fields=["status", "updated_at"])
+        return redirect(
+            f"{reverse('results:enrollment_subjects', args=[enrollment.pk])}"
+        )
 
-            # Subject names like "Mathematics" exist at BOTH junior and
-            # senior level — resolve using the student's own class level so
-            # a JSS1 student's "Mathematics" never gets attached to the
-            # senior-level Subject record (or vice versa).
-            subject_qs = Subject.objects.filter(name__iexact=subject_name)
-            if student.current_class:
-                subject = subject_qs.filter(level=student.current_class.subject_level).first()
-                if not subject:
-                    # Fall back to any match (e.g. the subject only exists
-                    # at one level) rather than failing outright.
-                    subject = subject_qs.first()
-            else:
-                subject = subject_qs.first()
 
-            if not subject:
-                errors.append(f"Row {row_number}: no subject named '{subject_name}'.")
+@method_decorator(registrar_required, name="dispatch")
+class StudentCSVRegistrationView(View):
+    template_name = "results/staff/bulk_register.html"
+
+    def get(self, request):
+        return render(request, self.template_name, {
+            "form": StudentCSVRegistrationForm(),
+        })
+
+    def post(self, request):
+        form = StudentCSVRegistrationForm(request.POST, request.FILES)
+        if not form.is_valid():
+            return render(request, self.template_name, {"form": form})
+
+        session = get_object_or_404(
+            AcademicSession,
+            pk=form.cleaned_data["academic_session"],
+        )
+        classroom = get_object_or_404(
+            ClassRoom,
+            pk=form.cleaned_data["classroom"],
+        )
+        try:
+            names = services.phase2_subject_names_for_classroom(classroom)
+        except ValidationError as exc:
+            form.add_error(None, exc)
+            return render(request, self.template_name, {"form": form})
+        level = "junior" if classroom.level.lower().startswith("jss") else "senior"
+        catalogue_names = set(
+            Subject.objects.filter(
+                name__in=names,
+                level=level,
+            ).values_list("name", flat=True)
+        )
+        missing_subjects = [name for name in names if name not in catalogue_names]
+        if missing_subjects:
+            form.add_error(
+                "csv_file",
+                "Subject catalogue is incomplete. Missing: " + ", ".join(missing_subjects),
+            )
+            return render(request, self.template_name, {"form": form})
+
+        uploaded = form.cleaned_data["csv_file"]
+        try:
+            text = uploaded.read().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            form.add_error("csv_file", "CSV must use UTF-8 or UTF-8 with BOM.")
+            return render(request, self.template_name, {"form": form})
+
+        reader = csv.DictReader(io.StringIO(text))
+        raw_headers = reader.fieldnames or []
+        headers = {
+            str(header).strip().lower().replace("-", "_").replace(" ", "_")
+            for header in raw_headers
+        }
+        required_headers = {
+            "school_student_id",
+            "surname",
+            "first_name",
+        }
+        missing_headers = sorted(required_headers - headers)
+        if missing_headers:
+            form.add_error(
+                "csv_file",
+                "Missing required columns: " + ", ".join(missing_headers),
+            )
+            return render(request, self.template_name, {"form": form})
+
+        preview_rows = []
+        errors = []
+        seen_ids = set()
+        row_count = 0
+        next_number = 1
+        sequence_state = services.AdmissionNumberSequence.objects.filter(
+            academic_session=session,
+            classroom=classroom,
+        ).first()
+        if sequence_state:
+            next_number = sequence_state.next_number
+
+        for row_number, raw_row in enumerate(reader, start=2):
+            row_count += 1
+            if row_count > 500:
+                errors.append("CSV exceeds the 500-row limit.")
+                break
+            row = {
+                str(key).strip().lower().replace("-", "_").replace(" ", "_"):
+                str(value).strip() if value is not None else ""
+                for key, value in raw_row.items()
+                if key is not None
+            }
+            student_id = row.get("school_student_id", "").strip().upper()
+            surname = row.get("surname", "").strip()
+            first_name = row.get("first_name", "").strip()
+            if not student_id:
+                errors.append(f"Row {row_number}: School Student ID is required.")
                 continue
-
-            try:
-                ca_score = float(row.get("ca_score") or 0)
-                exam_score = float(row.get("exam_score") or 0)
-            except ValueError:
-                errors.append(f"Row {row_number}: CA/Exam score must be a number.")
+            if student_id in seen_ids:
+                errors.append(f"Row {row_number}: duplicate School Student ID '{student_id}'.")
                 continue
+            seen_ids.add(student_id)
 
-            if ca_score > 30 or exam_score > 70 or ca_score < 0 or exam_score < 0:
+            matches = list(Student.objects.filter(school_student_id=student_id)[:2])
+            if len(matches) > 1:
                 errors.append(
-                    f"Row {row_number}: scores out of range (CA max 30, Exam max 70) for {admission_number}."
+                    f"Row {row_number}: School Student ID '{student_id}' is ambiguous."
                 )
                 continue
 
-            entry, was_created = ResultEntry.objects.update_or_create(
-                student=student, term=term, subject=subject,
-                defaults={"ca_score": ca_score, "exam_score": exam_score},
-            )
-            created += 1 if was_created else 0
-            updated += 0 if was_created else 1
-            touched_students.add(student.id)
+            student = matches[0] if matches else None
+            if student:
+                if not student.is_active:
+                    errors.append(
+                        f"Row {row_number}: Student '{student_id}' is inactive; review before enrollment."
+                    )
+                    continue
+                if surname and student.last_name and surname.lower() != student.last_name.lower():
+                    errors.append(
+                        f"Row {row_number}: surname conflicts with existing Student ID '{student_id}'."
+                    )
+                    continue
+                if first_name and student.first_name and first_name.lower() != student.first_name.lower():
+                    errors.append(
+                        f"Row {row_number}: first name conflicts with existing Student ID '{student_id}'."
+                    )
+                    continue
+                existing_enrollment = StudentEnrollment.objects.filter(
+                    student=student,
+                    academic_session=session,
+                ).first()
+                preview_number = (
+                    existing_enrollment.admission_number
+                    if existing_enrollment
+                    else ""
+                )
+                action = "reuse" if existing_enrollment else "existing student"
+            else:
+                if not surname or not first_name:
+                    errors.append(
+                        f"Row {row_number}: Surname and First Name are required for a new student."
+                    )
+                    continue
+                if next_number > 999:
+                    errors.append(
+                        f"Row {row_number}: admission-number sequence is exhausted."
+                    )
+                    continue
+                class_code = services.classroom_name_to_code(classroom)
+                preview_number = f"MDS{class_code}{next_number:03d}"
+                action = "new student"
+                next_number += 1
 
-        for student_id in touched_students:
-            services.recalculate_term_result_totals(Student.objects.get(pk=student_id), term)
-        entries_updated, term_results_updated = services.recalculate_positions_for_term(term)
+            preview_rows.append({
+                "row_number": row_number,
+                "school_student_id": student_id,
+                "surname": surname,
+                "first_name": first_name,
+                "middle_name": row.get("middle_name", ""),
+                "gender": row.get("gender", "").upper(),
+                "date_of_birth": row.get("date_of_birth", ""),
+                "guardian_name": row.get("guardian_name", ""),
+                "guardian_phone": row.get("guardian_phone", ""),
+                "action": action,
+                "preview_admission_number": preview_number,
+            })
 
-        return render(request, self.template_name, {
-            "form": ScoreCSVUploadForm(),
-            "summary": {
-                "created": created,
-                "updated": updated,
-                "students_touched": len(touched_students),
-                "entries_ranked": entries_updated,
-                "term_results_ranked": term_results_updated,
+        if not preview_rows and not errors:
+            errors.append("CSV contains no student rows.")
+
+        if errors:
+            return render(request, self.template_name, {
+                "form": form,
+                "preview_rows": preview_rows,
+                "errors": errors,
+                "session": session,
+                "classroom": classroom,
+            })
+
+        token = secrets.token_urlsafe(32)
+        canonical_preview = json.dumps(
+            {
+                "session_id": session.pk,
+                "classroom_id": classroom.pk,
+                "rows": preview_rows,
             },
-            "errors": errors,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        request.session[f"student_csv_preview_{token}"] = {
+            "session_id": session.pk,
+            "classroom_id": classroom.pk,
+            "rows": preview_rows,
+            "preview_digest": hashlib.sha256(canonical_preview.encode("utf-8")).hexdigest(),
+            "expires_at": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)).isoformat(),
+        }
+        return render(request, self.template_name, {
+            "form": StudentCSVRegistrationForm(),
+            "preview_rows": preview_rows,
+            "confirmation_token": token,
+            "session": session,
+            "classroom": classroom,
+            "subject_names": names,
         })
 
 
+@method_decorator(registrar_required, name="dispatch")
+class StudentCSVRegistrationConfirmView(View):
+    def post(self, request):
+        token = request.POST.get("confirmation_token", "")
+        payload = request.session.pop(f"student_csv_preview_{token}", None)
+        if not payload:
+            return redirect("results:bulk_register")
+
+        canonical_preview = json.dumps(
+            {
+                "session_id": payload["session_id"],
+                "classroom_id": payload["classroom_id"],
+                "rows": payload["rows"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        if hashlib.sha256(canonical_preview.encode("utf-8")).hexdigest() != payload.get("preview_digest"):
+            return render(request, "results/staff/bulk_register.html", {
+                "form": StudentCSVRegistrationForm(),
+                "errors": ["This preview is invalid or has been altered. Upload and preview the CSV again."],
+            })
+        try:
+            expires_at = datetime.datetime.fromisoformat(payload["expires_at"])
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
+            if expires_at < datetime.datetime.now(datetime.timezone.utc):
+                return render(request, "results/staff/bulk_register.html", {
+                    "form": StudentCSVRegistrationForm(),
+                    "errors": ["This preview has expired. Upload and preview the CSV again."],
+                })
+        except (KeyError, ValueError):
+            return render(request, "results/staff/bulk_register.html", {
+                "form": StudentCSVRegistrationForm(),
+                "errors": ["This preview is invalid. Upload and preview the CSV again."],
+            })
+
+        session = get_object_or_404(AcademicSession, pk=payload["session_id"])
+        classroom = get_object_or_404(ClassRoom, pk=payload["classroom_id"])
+        errors = []
+        created_count = 0
+        enrollment_count = 0
+        seen_student_ids = set()
+        try:
+            with transaction.atomic():
+                for row in payload["rows"]:
+                    student_id = row["school_student_id"]
+                    if student_id in seen_student_ids:
+                        raise ValidationError(
+                            f"Duplicate School Student ID '{student_id}' in the confirmed preview."
+                        )
+                    seen_student_ids.add(student_id)
+                    matches = list(
+                        Student.objects.select_for_update().filter(
+                            school_student_id=student_id
+                        )[:2]
+                    )
+                    if len(matches) > 1:
+                        raise ValidationError(
+                            f"School Student ID '{student_id}' became ambiguous."
+                        )
+                    student = matches[0] if matches else None
+                    if student is None:
+                        if not row["surname"] or not row["first_name"]:
+                            raise ValidationError(
+                                f"Row {row['row_number']}: Surname and First Name are required."
+                            )
+                        dob = None
+                        if row["date_of_birth"]:
+                            try:
+                                dob = datetime.date.fromisoformat(row["date_of_birth"])
+                            except ValueError:
+                                raise ValidationError(
+                                    f"Row {row['row_number']}: invalid date_of_birth."
+                                )
+                        gender = row["gender"] if row["gender"] in {"M", "F"} else ""
+                        if row["gender"] and not gender:
+                            raise ValidationError(
+                                f"Row {row['row_number']}: gender must be M or F."
+                            )
+                        student = Student.objects.create(
+                            school_student_id=student_id,
+                            first_name=row["first_name"],
+                            middle_name=row["middle_name"],
+                            last_name=row["surname"],
+                            gender=gender,
+                            date_of_birth=dob,
+                            guardian_name=row["guardian_name"],
+                            guardian_phone=row["guardian_phone"],
+                        )
+                        created_count += 1
+                    elif not student.is_active:
+                        raise ValidationError(
+                            f"Row {row['row_number']}: Student ID '{student_id}' is inactive."
+                        )
+                    else:
+                        if row["surname"] and student.last_name.lower() != row["surname"].lower():
+                            raise ValidationError(
+                                f"Row {row['row_number']}: surname conflicts with existing Student ID '{student_id}'."
+                            )
+                        if row["first_name"] and student.first_name.lower() != row["first_name"].lower():
+                            raise ValidationError(
+                                f"Row {row['row_number']}: first name conflicts with existing Student ID '{student_id}'."
+                            )
+
+                    had_prior_enrollment = StudentEnrollment.objects.filter(
+                        student=student
+                    ).exists()
+                    enrollment, enrollment_created = services.create_student_enrollment(
+                        student,
+                        session,
+                        classroom,
+                        enrollment_type="imported",
+                        created_by=request.user,
+                    )
+                    services.allocate_enrollment_subjects(enrollment)
+                    services.reconcile_enrollment_issue(
+                        enrollment,
+                        resolved_by=request.user,
+                    )
+                    if enrollment_created:
+                        enrollment_count += 1
+                    if not had_prior_enrollment:
+                        student.current_class = classroom
+                        student.admission_number = enrollment.admission_number
+                        student.save(update_fields=["current_class", "admission_number"])
+        except (ValidationError, IntegrityError) as exc:
+            if hasattr(exc, "messages"):
+                errors.extend(exc.messages)
+            else:
+                errors.append(str(exc))
+            return render(request, "results/staff/bulk_register.html", {
+                "form": StudentCSVRegistrationForm(),
+                "errors": errors,
+            })
+
+        return render(request, "results/staff/bulk_register.html", {
+            "form": StudentCSVRegistrationForm(),
+            "summary": {
+                "students_created": created_count,
+                "enrollments_created": enrollment_count,
+            },
+        })
+
+
+@method_decorator(registrar_required, name="dispatch")
+class StudentCSVTemplateView(View):
+    def get(self, request):
+        content = (
+            "school_student_id,surname,first_name,middle_name,"
+            "gender,date_of_birth,guardian_name,guardian_phone\n"
+        )
+        response = HttpResponse(content, content_type="text/csv")
+        response["Content-Disposition"] = "attachment; filename=student_registration_template.csv"
+        return response
+
+
+# ==============================================================================
+# Staff-only tools: position recalculation and master sheets
+# ==============================================================================
 @method_decorator(it_staff_required, name="dispatch")
 class MasterSheetView(View):
     """
-    Printable class-wide broadsheet: every active student in a class, every
-    subject as a column, for one term OR cumulative results for one session.
-    For teachers/admin, not parents. Supports both term-based and session 
-    cumulative (annual broadsheet) displays with flexible print formatting.
+    Printable class-wide broadsheet for results eligible for IT printing:
+    published, unblocked term results or published annual session results.
     """
     template_name = "results/staff/master_sheet.html"
 
@@ -273,15 +740,20 @@ class MasterSheetView(View):
 
             session = AcademicSession.objects.get(pk=session_id)
             classroom = ClassRoom.objects.get(pk=classroom_id)
-            students = list(classroom.students.filter(is_active=True).order_by("last_name", "first_name"))
+            roster = _session_class_roster(session, classroom)
+            students = [student for student, _ in roster]
+            enrollments_by_student = {student.id: enrollment for student, enrollment in roster}
             
-            # Get session results (cumulative annual data)
-            session_results_by_student = {}
-            for student in students:
-                session_result = SessionResult.objects.filter(
-                    student=student, session=session
-                ).first()
-                session_results_by_student[student.id] = session_result
+            session_results_by_student = {
+                result.student_id: result
+                for result in SessionResult.objects.filter(
+                    student__in=students, session=session, is_published=True
+                )
+            }
+            students = [
+                student for student in students
+                if student.id in session_results_by_student
+            ]
 
             return render(request, self.template_name, {
                 "form": MasterSheetForm(**form_kwargs),
@@ -289,6 +761,7 @@ class MasterSheetView(View):
                 "session": session,
                 "classroom": classroom,
                 "students": students,
+                "enrollments_by_student": enrollments_by_student,
                 "session_results_by_student": session_results_by_student,
             })
         else:
@@ -305,7 +778,22 @@ class MasterSheetView(View):
 
             term = Term.objects.get(pk=term_id)
             classroom = ClassRoom.objects.get(pk=classroom_id)
-            students = list(classroom.students.filter(is_active=True).order_by("last_name", "first_name"))
+            roster = _session_class_roster(term.session, classroom)
+            roster_students = [student for student, _ in roster]
+            enrollments_by_student = {student.id: enrollment for student, enrollment in roster}
+            eligible_term_results = {
+                result.student_id: result
+                for result in TermResult.objects.filter(
+                    student__in=roster_students,
+                    term=term,
+                    is_published=True,
+                    is_blocked=False,
+                )
+            }
+            students = [
+                student for student in roster_students
+                if student.id in eligible_term_results
+            ]
 
             subjects = list(
                 Subject.objects.filter(
@@ -317,9 +805,9 @@ class MasterSheetView(View):
             for student in students:
                 entries = {
                     e.subject_id: e
-                    for e in ResultEntry.objects.filter(student=student, term=term)
+                    for e in services.eligible_result_entries(student, term)
                 }
-                term_result = TermResult.objects.filter(student=student, term=term).first()
+                term_result = eligible_term_results[student.id]
                 entries_by_student[student.id] = {"entries": entries, "term_result": term_result}
 
             return render(request, self.template_name, {
@@ -328,313 +816,12 @@ class MasterSheetView(View):
                 "term": term,
                 "classroom": classroom,
                 "students": students,
+                "enrollments_by_student": enrollments_by_student,
                 "subjects": subjects,
                 "entries_by_student": entries_by_student,
             })
 
 
-TERM_SHEET_NAMES = {"1ST TERM": "first", "2ND TERM": "second", "3RD TERM": "third"}
-SUBJECT_BLOCK_START_COL = 2  # 0-indexed: col 0=admission_no, col 1=student name, col 2 onward=subjects
-SUBJECT_BLOCK_WIDTH = 4      # CA, Exam, Total, Grade
-
-
-@method_decorator(staff_member_required, name="dispatch")
-class WorkbookUploadView(View):
-    """
-    Uploads the school's real result workbook (REGISTER + 1ST/2ND/3RD TERM +
-    BROADSHEET sheets) for one class/arm at a time. In one pass:
-      1. REGISTER  -> creates any Student who doesn't already exist
-      2. each TERM sheet present -> creates/updates ResultEntry rows,
-         skipping subjects with no score entered (a school uploading
-         mid-term won't have every subject filled in yet)
-      3. BROADSHEET -> creates/updates the SessionResult (annual summary)
-
-    Only step 1 requires the REGISTER sheet; any of the other sheets can
-    be absent (e.g. uploading First Term only, before Second/Third exist).
-    """
-    template_name = "results/staff/upload_workbook.html"
-
-    def get(self, request):
-        return render(request, self.template_name, {"form": WorkbookUploadForm()})
-
-    def post(self, request):
-        form = WorkbookUploadForm(request.POST, request.FILES)
-        if not form.is_valid():
-            return render(request, self.template_name, {"form": form})
-
-        session = AcademicSession.objects.get(pk=form.cleaned_data["session"])
-        workbook_file = form.cleaned_data["workbook_file"]
-
-        try:
-            wb = openpyxl.load_workbook(workbook_file, data_only=True)
-        except Exception as exc:
-            return render(request, self.template_name, {
-                "form": form, "errors": [f"Could not read this file as an Excel workbook: {exc}"],
-            })
-
-        errors = []
-        summary = {"students_created": 0, "students_updated": 0, "scores_written": 0, "terms_processed": []}
-
-        classroom, class_errors = self._process_register(wb, summary)
-        errors.extend(class_errors)
-
-        if classroom:
-            for sheet_name, term_key in TERM_SHEET_NAMES.items():
-                if sheet_name in wb.sheetnames:
-                    term_errors = self._process_term_sheet(wb[sheet_name], term_key, session, classroom, summary)
-                    errors.extend(term_errors)
-                    if not term_errors:
-                        summary["terms_processed"].append(sheet_name)
-
-            if "BROADSHEET" in wb.sheetnames:
-                broadsheet_errors = self._process_broadsheet(wb["BROADSHEET"], session, summary)
-                errors.extend(broadsheet_errors)
-
-        return render(request, self.template_name, {
-            "form": WorkbookUploadForm(),
-            "summary": summary if classroom else None,
-            "classroom": classroom,
-            "errors": errors,
-        })
-
-    # ------------------------------------------------------------------
-    def _process_register(self, wb, summary):
-        """Parses the REGISTER sheet: identifies the class/arm, creates any
-        missing Student records. Returns (classroom_or_None, errors)."""
-        if "REGISTER" not in wb.sheetnames:
-            return None, ["This workbook has no REGISTER sheet — cannot identify the class or students."]
-
-        ws = wb["REGISTER"]
-        errors = []
-
-        # Class code is a labeled cell, e.g. "Class Code:" | "J1A" — search
-        # the first few rows for it rather than assuming a fixed cell,
-        # since the register's header layout could shift slightly.
-        class_code = None
-        for row in ws.iter_rows(min_row=1, max_row=6, values_only=True):
-            for i, cell in enumerate(row):
-                if cell and str(cell).strip().lower().startswith("class code"):
-                    if i + 1 < len(row) and row[i + 1]:
-                        class_code = str(row[i + 1]).strip()
-        if not class_code:
-            return None, ["Could not find 'Class Code:' in the REGISTER sheet."]
-
-        classroom_name, level = services.classroom_code_to_name(class_code)
-        if not classroom_name:
-            return None, [f"Class code '{class_code}' doesn't match the expected pattern (e.g. J1A, S2B)."]
-
-        classroom, _ = ClassRoom.objects.get_or_create(
-            name=classroom_name,
-            defaults={"level": classroom_name[:-1].lower(), "arm": classroom_name[-1]},
-        )
-
-        # Find the header row (contains "Admission No." literally), then read
-        # every row below it until a blank admission number ends the list.
-        header_row_index = None
-        for row_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=10, values_only=True), start=1):
-            if any(cell and "admission" in str(cell).lower() for cell in row):
-                header_row_index = row_idx
-                break
-        if not header_row_index:
-            return classroom, ["Could not find the 'Admission No.' header row in REGISTER."]
-
-        for row in ws.iter_rows(min_row=header_row_index + 1, values_only=True):
-            admission_number = (str(row[1]).strip() if row[1] else "")
-            if not admission_number:
-                continue
-            surname = (str(row[2]).strip() if row[2] else "")
-            first_name = (str(row[3]).strip() if row[3] else "")
-            if not surname or not first_name:
-                errors.append(f"Register row for '{admission_number}' is missing a surname or first name — skipped.")
-                continue
-
-            student, was_created = Student.objects.get_or_create(
-                admission_number=admission_number,
-                defaults={"first_name": first_name, "last_name": surname, "current_class": classroom},
-            )
-            if was_created:
-                summary["students_created"] += 1
-            else:
-                # Keep an existing student's class in sync with this register.
-                if student.current_class_id != classroom.id:
-                    student.current_class = classroom
-                    student.save(update_fields=["current_class"])
-                summary["students_updated"] += 1
-
-        return classroom, errors
-
-    @staticmethod
-    def _level_code(classroom_name):
-        return "junior" if classroom_name.startswith("JSS") else "senior"
-
-    # ------------------------------------------------------------------
-    def _process_term_sheet(self, ws, term_key, session, classroom, summary):
-        """Import one term using cached lookups and batched score writes."""
-        from decimal import Decimal, InvalidOperation
-
-        errors = []
-        term, _ = Term.objects.get_or_create(session=session, name=term_key)
-        level = self._level_code(classroom.name)
-
-        # Resolve each subject header once, rather than querying for every row.
-        header_row = [cell.value for cell in ws[3]]
-        subject_columns = []
-        col = SUBJECT_BLOCK_START_COL
-        stop_headers = {"OVERALL TOTAL", "SUBJECT EVALUATED", "SUBJECT OFFERED", "AVERAGE", "POSITION"}
-        while col < len(header_row) and header_row[col]:
-            header_text = str(header_row[col]).strip()
-            if header_text.upper() in stop_headers:
-                break
-            subject = services.resolve_subject(header_text, level)
-            if subject is None:
-                errors.append(f"{term.get_name_display()}: unrecognized subject column '{header_text}' — skipped.")
-            else:
-                subject_columns.append((subject, col))
-            col += SUBJECT_BLOCK_WIDTH
-
-        # Load students once; admission numbers are matched case-insensitively.
-        students_by_admission = {
-            s.admission_number.casefold(): s
-            for s in Student.objects.all()
-        }
-        # Keep support for previously registered students whose current class
-        # may not have been synchronized yet, without one query per workbook row.
-        admission_values = set()
-        parsed_rows = []
-        for row_number, row in enumerate(ws.iter_rows(min_row=5, values_only=True), start=5):
-            admission = str(row[0]).strip() if row and row[0] else ""
-            if not admission:
-                continue
-            admission_values.add(admission.casefold())
-            parsed_rows.append((row_number, admission, row))
-
-        # Validate and collect changes before touching result rows.
-        pending = {}
-        touched_student_ids = set()
-        for row_number, admission, row in parsed_rows:
-            student = students_by_admission.get(admission.casefold())
-            if not student:
-                errors.append(f"{term.get_name_display()}: no student '{admission}' on row {row_number} — run REGISTER import first.")
-                continue
-            for subject, ca_col in subject_columns:
-                ca_raw = row[ca_col] if ca_col < len(row) else None
-                exam_raw = row[ca_col + 1] if ca_col + 1 < len(row) else None
-                if ca_raw is None and exam_raw is None:
-                    continue
-                try:
-                    ca = Decimal(str(ca_raw or 0))
-                    exam = Decimal(str(exam_raw or 0))
-                except (InvalidOperation, TypeError, ValueError):
-                    errors.append(f"{term.get_name_display()}: invalid score for {admission}, {subject.name} — skipped.")
-                    continue
-                if ca < 0 or ca > 30 or exam < 0 or exam > 70:
-                    errors.append(f"{term.get_name_display()}: {admission}, {subject.name}: CA must be 0–30 and exam 0–70 — skipped.")
-                    continue
-                pending[(student.id, subject.id)] = (student, subject, ca, exam)
-                touched_student_ids.add(student.id)
-
-        if not pending:
-            return errors
-
-        student_ids = list(touched_student_ids)
-        subject_ids = list({key[1] for key in pending})
-        with transaction.atomic():
-            existing = {
-                (entry.student_id, entry.subject_id): entry
-                for entry in ResultEntry.objects.filter(
-                    term=term, student_id__in=student_ids, subject_id__in=subject_ids
-                )
-            }
-            to_create, to_update = [], []
-            for key, (student, subject, ca, exam) in pending.items():
-                entry = existing.get(key)
-                if entry:
-                    entry.ca_score = ca
-                    entry.exam_score = exam
-                    to_update.append(entry)
-                else:
-                    to_create.append(ResultEntry(
-                        student=student, term=term, subject=subject,
-                        ca_score=ca, exam_score=exam,
-                    ))
-            if to_create:
-                ResultEntry.objects.bulk_create(to_create, batch_size=500)
-            if to_update:
-                ResultEntry.objects.bulk_update(to_update, ["ca_score", "exam_score"], batch_size=500)
-            summary["scores_written"] += len(pending)
-
-            # Recompute totals in memory from one query, preserving publication
-            # and blocking flags on existing TermResult rows.
-            from collections import defaultdict
-            totals = defaultdict(lambda: [Decimal("0"), 0])
-            for entry in ResultEntry.objects.filter(term=term, student_id__in=student_ids):
-                totals[entry.student_id][0] += (entry.ca_score or 0) + (entry.exam_score or 0)
-                totals[entry.student_id][1] += 1
-            current_results = {
-                tr.student_id: tr for tr in TermResult.objects.filter(term=term, student_id__in=student_ids)
-            }
-            new_results, changed_results = [], []
-            for student_id in student_ids:
-                total, count = totals[student_id]
-                average = round(total / count, 1) if count else None
-                result = current_results.get(student_id)
-                if result:
-                    result.overall_total = total
-                    result.average = average
-                    changed_results.append(result)
-                else:
-                    new_results.append(TermResult(
-                        student_id=student_id, term=term, overall_total=total, average=average
-                    ))
-            if new_results:
-                TermResult.objects.bulk_create(new_results, batch_size=500)
-            if changed_results:
-                TermResult.objects.bulk_update(changed_results, ["overall_total", "average"], batch_size=500)
-
-        services.recalculate_positions_for_term(term)
-        return errors
-
-    # ------------------------------------------------------------------
-    def _process_broadsheet(self, ws, session, summary):
-        """Parses the BROADSHEET sheet: one row per student with the
-        finalized annual totals and the staff's promotion decision."""
-        errors = []
-        header_row_index = None
-        for row_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=8, values_only=True), start=1):
-            if any(cell and "admission" in str(cell).lower() for cell in row):
-                header_row_index = row_idx
-                break
-        if not header_row_index:
-            errors.append("Could not find the header row in BROADSHEET — session summary not imported.")
-            return errors
-
-        promotion_map = {
-            "PROMOTED": "promoted", "PROMOTED_ON_TRIAL": "promoted_on_trial", "REPEAT": "repeat",
-        }
-
-        for row in ws.iter_rows(min_row=header_row_index + 1, values_only=True):
-            admission_number = (str(row[1]).strip() if row[1] else "")
-            if not admission_number:
-                continue
-            student = Student.objects.filter(admission_number__iexact=admission_number).first()
-            if not student:
-                errors.append(f"BROADSHEET: no student '{admission_number}'.")
-                continue
-
-            raw_status = (str(row[9]).strip().upper() if len(row) > 9 and row[9] else "")
-            SessionResult.objects.update_or_create(
-                student=student, session=session,
-                defaults={
-                    "first_term_total": row[3], "second_term_total": row[4], "third_term_total": row[5],
-                    "cumulative_total": row[6], "session_average": row[7],
-                    "overall_position": str(row[8]) if row[8] is not None else "",
-                    "promotion_status": promotion_map.get(raw_status, ""),
-                },
-            )
-        return errors
-
-
-# ==============================================================================
 # Staff-only printing: individual results and whole-class bulk printing,
 # without a scratch card — for form teachers/admin who already have
 # legitimate access to every student's record, not just their own child's.
@@ -650,7 +837,10 @@ class StaffResultPrintView(View):
         term_result = get_object_or_404(
             TermResult, student=student, term=term, is_published=True, is_blocked=False
         )
-        result_entries = ResultEntry.objects.filter(student=student, term=term).select_related("subject")
+        enrollment = StudentEnrollment.objects.filter(
+            student=student, academic_session=term.session
+        ).select_related("classroom").first()
+        result_entries = services.eligible_result_entries(student, term).select_related("subject")
         psychomotor_ratings = PsychomotorRating.objects.filter(
             student=student, term=term
         ).select_related("skill")
@@ -658,6 +848,7 @@ class StaffResultPrintView(View):
         return render(request, self.template_name, {
             "term_result": term_result,
             "student": student,
+            "enrollment": enrollment,
             "result_entries": result_entries,
             "psychomotor_ratings": psychomotor_ratings,
         })
@@ -686,37 +877,42 @@ class StaffClassResultsPrintView(View):
 
         term = get_object_or_404(Term, pk=term_id, session_id=session_id)
         classroom = get_object_or_404(ClassRoom, pk=classroom_id)
-        students = classroom.students.filter(
-            is_active=True,
-            term_results__term=term,
-            term_results__is_published=True,
-            term_results__is_blocked=False,
-        ).distinct().order_by("last_name", "first_name").prefetch_related(
-            Prefetch(
-                "term_results",
-                queryset=TermResult.objects.filter(
-                    term=term, is_published=True, is_blocked=False
-                ),
-                to_attr="selected_term_results",
-            ),
-            Prefetch(
-                "result_entries",
-                queryset=ResultEntry.objects.filter(term=term).select_related("subject"),
-                to_attr="selected_result_entries",
-            ),
-            Prefetch(
-                "psychomotor_ratings",
-                queryset=PsychomotorRating.objects.filter(term=term).select_related("skill"),
-                to_attr="selected_psychomotor_ratings",
-            ),
-        )
+        roster = _session_class_roster(term.session, classroom)
+        students = [student for student, _ in roster if student.is_active]
+        enrollments_by_student = {student.id: enrollment for student, enrollment in roster}
+        term_results = {
+            result.student_id: result
+            for result in TermResult.objects.filter(
+                student__in=students, term=term, is_published=True, is_blocked=False
+            )
+        }
+        result_entries = []
+        for student in students:
+            result_entries.extend(
+                services.eligible_result_entries(student, term).select_related("subject")
+            )
+        entries_by_student = {}
+        for entry in result_entries:
+            entries_by_student.setdefault(entry.student_id, []).append(entry)
+        ratings = PsychomotorRating.objects.filter(
+            student__in=students, term=term
+        ).select_related("skill")
+        ratings_by_student = {}
+        for rating in ratings:
+            ratings_by_student.setdefault(rating.student_id, []).append(rating)
 
-        sheets = [{
-            "student": student,
-            "term_result": student.selected_term_results[0],
-            "result_entries": student.selected_result_entries,
-            "psychomotor_ratings": student.selected_psychomotor_ratings,
-        } for student in students]
+        sheets = []
+        for student in students:
+            term_result = term_results.get(student.id)
+            if not term_result:
+                continue
+            sheets.append({
+                "student": student,
+                "enrollment": enrollments_by_student.get(student.id),
+                "term_result": term_result,
+                "result_entries": entries_by_student.get(student.id, []),
+                "psychomotor_ratings": ratings_by_student.get(student.id, []),
+            })
 
         return render(request, self.template_name, {
             "form": form,
@@ -730,8 +926,8 @@ class StaffClassResultsPrintView(View):
 class PromotionResultView(View):
     """
     Prints promotion results (cumulative annual data) for each student in a class
-    at the end of an academic session. Shows: cumulative score, average, position,
-    and promotion status (Promoted/Promoted on Trial/Repeat).
+    at the end of an academic session. Only published SessionResults are shown.
+    Displays cumulative score, average, position, and promotion status.
     Optimized for printing with landscape mode and flexible scaling.
     """
     template_name = "results/staff/promotion_result.html"
@@ -749,16 +945,20 @@ class PromotionResultView(View):
 
         session = AcademicSession.objects.get(pk=session_id)
         classroom = ClassRoom.objects.get(pk=classroom_id)
-        students = list(classroom.students.filter(is_active=True).order_by("last_name", "first_name"))
+        roster = _session_class_roster(session, classroom)
 
-        # Gather promotion data for all students in the class
         promotions = []
-        for student in students:
+        for student, enrollment in roster:
+            if not student.is_active:
+                continue
             session_result = SessionResult.objects.filter(
-                student=student, session=session
+                student=student, session=session, is_published=True
             ).first()
+            if not session_result:
+                continue
             promotions.append({
                 "student": student,
+                "enrollment": enrollment,
                 "session_result": session_result,
             })
 

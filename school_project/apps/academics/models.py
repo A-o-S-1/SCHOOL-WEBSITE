@@ -2,6 +2,41 @@ from django.core.exceptions import ValidationError
 from django.db import models
 
 
+SENIOR_SUBJECT_TRACKS_BY_ARM = {
+    "A": {
+        "English Studies": "core",
+        "Mathematics": "core",
+        "Biology": "science",
+        "Chemistry": "science",
+        "Physics": "science",
+        "Agricultural Science": "science",
+        "Digital Technology": "shared",
+        "Citizenship & Heritage Studies": "core",
+        "C.R.S": "core",
+        "Geography": "science",
+        "Health Science": "science",
+        "Livestock Farming": "shared",
+        "Catholic Social Teaching": "core",
+    },
+    "B": {
+        "English Studies": "core",
+        "Mathematics": "core",
+        "Economics": "arts",
+        "Government": "arts",
+        "C.R.S": "core",
+        "Literature": "arts",
+        "Commerce": "arts",
+        "Financial Accounting": "arts",
+        "History": "arts",
+        "Livestock Farming": "shared",
+        "Digital Technology": "shared",
+        "Citizenship & Heritage Studies": "core",
+        "Catholic Social Teaching": "core",
+        "Marketing": "arts",
+    },
+}
+
+
 class AcademicsPage(models.Model):
     """
     Singleton intro copy for the Academics page — explains the school's
@@ -79,6 +114,7 @@ class Subject(models.Model):
         ("science", "Science Track"),
         ("arts", "Arts Track"),
         ("commercial", "Commercial Track"),
+        ("shared", "Shared across senior tracks"),
     ]
 
     name = models.CharField(max_length=100)
@@ -88,7 +124,7 @@ class Subject(models.Model):
         max_length=12,
         choices=TRACK_CHOICES,
         blank=True,
-        help_text="Only relevant for Senior Secondary subjects.",
+        help_text="Senior subjects use Core, Science, Humanities, or Shared track identity.",
     )
     description = models.CharField(max_length=255, blank=True)
 

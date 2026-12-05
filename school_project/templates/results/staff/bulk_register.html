@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+
+{% block title %}Bulk Student Registration — {{ school_info.school_name }}{% endblock %}
+
+{% block content %}
+<section class="page-hero no-print">
+    <div class="container">
+        <p class="eyebrow">Student Registration</p>
+        <h1>Bulk Student Registration</h1>
+        <p class="page-hero__lede">Upload a student-registration CSV only. This route cannot import scores or results.</p>
+    </div>
+</section>
+<section class="section no-print">
+    <div class="container container--narrow">
+        {% if form.non_field_errors %}
+        <div class="alert alert--error">
+            <ul>{% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
+        {% if errors %}
+        <div class="alert alert--error">
+            <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
+        {% if form %}
+        <p><a href="{% url 'results:bulk_register_template' %}">Download CSV template</a></p>
+        <form method="post" enctype="multipart/form-data" class="site-form">
+            {% csrf_token %}
+            {% include "partials/form_field.html" with field=form.academic_session %}
+            {% include "partials/form_field.html" with field=form.classroom %}
+            {% include "partials/form_field.html" with field=form.csv_file %}
+            <button type="submit" class="btn btn--accent">Preview CSV</button>
+        </form>
+        {% endif %}
+
+        {% if preview_rows %}
+        <h2>Preview</h2>
+        <p>Session: {{ session.label }} | Class: {{ classroom.name }}</p>
+        {% if subject_names %}
+        <p><strong>Applicable subjects:</strong> {{ subject_names|join:", " }}</p>
+        {% endif %}
+        <table>
+            <thead><tr><th>Row</th><th>Student ID</th><th>Name</th><th>Action</th><th>Admission Preview</th></tr></thead>
+            <tbody>
+            {% for row in preview_rows %}
+            <tr>
+                <td>{{ row.row_number }}</td>
+                <td>{{ row.school_student_id }}</td>
+                <td>{{ row.first_name }} {{ row.surname }}</td>
+                <td>{{ row.action }}</td>
+                <td>{{ row.preview_admission_number|default:"Existing number" }}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        <form method="post" action="{% url 'results:bulk_register_confirm' %}" class="site-form">
+            {% csrf_token %}
+            <input type="hidden" name="confirmation_token" value="{{ confirmation_token }}">
+            <p class="alert alert--error">Confirmation registers every valid preview row in one transaction.</p>
+            <button type="submit" class="btn btn--accent">Confirm and Register</button>
+        </form>
+        {% endif %}
+
+        {% if summary %}
+        <div class="alert alert--success">
+            <p>{{ summary.students_created }} student(s) created; {{ summary.enrollments_created }} enrollment(s) created.</p>
+        </div>
+        {% endif %}
+    </div>
+</section>
+{% endblock %}

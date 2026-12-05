@@ -39,6 +39,10 @@
                 <p class="eyebrow">Student records</p>
                 <h2>Find a result</h2>
             </div>
+            <div class="staff-dashboard-actions">
+                <a href="{% url 'results:register_student' %}" class="btn btn--outline-dark">Register Student</a>
+                <a href="{% url 'results:bulk_register' %}" class="btn btn--outline-dark">Bulk Register (CSV)</a>
+            </div>
         </div>
 
         <form method="get" class="staff-filter-panel staff-filter-grid no-print">
@@ -93,8 +97,8 @@
                     {% for student in students_page %}
                     <tr>
                         <td class="staff-student-name">{{ student.full_name }}</td>
-                        <td>{{ student.admission_number }}</td>
-                        <td>{{ student.current_class|default:"—" }}</td>
+                        <td>{% if student.dashboard_enrollment %}{{ student.dashboard_enrollment.admission_number }}{% else %}—{% endif %}</td>
+                        <td>{% if student.dashboard_enrollment %}{{ student.dashboard_enrollment.classroom }}{% else %}—{% endif %}</td>
                         <td>
                             {% if not selected_term %}
                                 <span class="staff-result-status">Select a term</span>

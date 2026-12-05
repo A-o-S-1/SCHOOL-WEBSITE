@@ -1,5 +1,7 @@
 from django import forms
 
+from .models import Student, StudentEnrollment
+
 
 class StaffDashboardFilterForm(forms.Form):
     search = forms.CharField(label="Student", required=False)
@@ -37,29 +39,108 @@ class StaffDashboardFilterForm(forms.Form):
         return cleaned_data
 
 
-class ScoreCSVUploadForm(forms.Form):
-    """
-    Bulk score upload. Expected CSV columns (header row required):
-        admission_number, subject, ca_score, exam_score
-    One term is chosen for the whole file — every row in one upload
-    belongs to the same term, since that's how a teacher/admin naturally
-    works (marking one term's scores in one sitting).
-    """
-    term = forms.ChoiceField(label="Term")
-    csv_file = forms.FileField(label="CSV File")
+class StudentEnrollmentForm(forms.Form):
+    academic_session = forms.ChoiceField(label="Academic session")
+    classroom = forms.ChoiceField(label="Class")
+    student = forms.ModelChoiceField(
+        label="Existing student (returning or promoted)",
+        queryset=None,
+        required=False,
+        empty_label="New student",
+    )
+    school_student_id = forms.CharField(label="Permanent school Student ID", max_length=50, required=False)
+    first_name = forms.CharField(label="First name", max_length=100, required=False)
+    middle_name = forms.CharField(label="Other / middle name", max_length=100, required=False)
+    last_name = forms.CharField(label="Surname", max_length=100, required=False)
+    gender = forms.ChoiceField(label="Gender", choices=[("", "Select"), *Student.GENDER_CHOICES], required=False)
+    date_of_birth = forms.DateField(
+        label="Date of birth", required=False, widget=forms.DateInput(attrs={"type": "date"})
+    )
+    guardian_name = forms.CharField(label="Guardian name", max_length=150, required=False)
+    guardian_phone = forms.CharField(label="Guardian phone", max_length=30, required=False)
+    enrollment_type = forms.ChoiceField(label="Enrollment type", choices=StudentEnrollment.ENROLLMENT_TYPE_CHOICES)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        from .models import Term
-        self.fields["term"].choices = [
-            (t.id, str(t)) for t in Term.objects.select_related("session").all()
+        from .models import AcademicSession, ClassRoom
+
+        self.fields["academic_session"].choices = [
+            (session.pk, session.label) for session in AcademicSession.objects.all()
+        ]
+        self.fields["classroom"].choices = [
+            (classroom.pk, classroom.name) for classroom in ClassRoom.objects.all()
+        ]
+        self.fields["student"].queryset = Student.objects.filter(is_active=True).order_by(
+            "last_name", "first_name", "pk"
+        )
+
+    def clean(self):
+        cleaned = super().clean()
+        student = cleaned.get("student")
+        school_student_id = (cleaned.get("school_student_id") or "").strip()
+        school_student_id = school_student_id.upper()
+        cleaned["school_student_id"] = school_student_id
+        session_id = cleaned.get("academic_session")
+
+        if student:
+            existing_enrollment = StudentEnrollment.objects.filter(
+                student=student, academic_session_id=session_id
+            ).first()
+            if existing_enrollment and str(existing_enrollment.classroom_id) != str(
+                cleaned.get("classroom")
+            ):
+                self.add_error(
+                    "student",
+                    "This student already has an enrollment in a different class for that session.",
+                )
+            enrollment_type = cleaned.get("enrollment_type")
+            if enrollment_type == "new":
+                self.add_error("enrollment_type", "Choose Returning, Promoted, or Manual placement for an existing student.")
+            if school_student_id:
+                if student.school_student_id and school_student_id != student.school_student_id:
+                    self.add_error("school_student_id", "Use the selected student's existing permanent ID.")
+                elif not student.school_student_id and Student.objects.filter(
+                    school_student_id=school_student_id
+                ).exclude(pk=student.pk).exists():
+                    self.add_error("school_student_id", "That permanent school Student ID is already in use.")
+        else:
+            if not school_student_id:
+                self.add_error("school_student_id", "A permanent school Student ID is required for a new student.")
+            elif Student.objects.filter(school_student_id=school_student_id).exists():
+                self.add_error("school_student_id", "That permanent school Student ID is already in use.")
+            if cleaned.get("enrollment_type") != "new":
+                self.add_error("enrollment_type", "New students must use the New admission enrollment type.")
+            if not cleaned.get("first_name"):
+                self.add_error("first_name", "Enter a first name for a new student.")
+            if not cleaned.get("last_name"):
+                self.add_error("last_name", "Enter a surname for a new student.")
+
+        return cleaned
+
+
+class StudentCSVRegistrationForm(forms.Form):
+    academic_session = forms.ChoiceField(label="Academic session")
+    classroom = forms.ChoiceField(label="Class")
+    csv_file = forms.FileField(label="Student registration CSV")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from .models import AcademicSession, ClassRoom
+
+        self.fields["academic_session"].choices = [
+            (session.pk, session.label) for session in AcademicSession.objects.all()
+        ]
+        self.fields["classroom"].choices = [
+            (classroom.pk, classroom.name) for classroom in ClassRoom.objects.all()
         ]
 
     def clean_csv_file(self):
-        f = self.cleaned_data["csv_file"]
-        if not f.name.lower().endswith(".csv"):
-            raise forms.ValidationError("Please upload a .csv file.")
-        return f
+        uploaded = self.cleaned_data["csv_file"]
+        if not uploaded.name.lower().endswith(".csv"):
+            raise forms.ValidationError("Upload a CSV file with a .csv extension.")
+        if uploaded.size > 2 * 1024 * 1024:
+            raise forms.ValidationError("CSV file is too large; the maximum size is 2 MB.")
+        return uploaded
 
 
 class MasterSheetForm(forms.Form):
@@ -85,31 +166,6 @@ class MasterSheetForm(forms.Form):
         self.fields["classroom"].choices = [
             (c.id, c.name) for c in ClassRoom.objects.all()
         ]
-
-
-class WorkbookUploadForm(forms.Form):
-    """
-    Upload the school's actual result workbook — one file per class/arm,
-    containing REGISTER, 1ST/2ND/3RD TERM, and BROADSHEET sheets exactly
-    as the school's real template produces them. This single upload
-    creates missing Student records from REGISTER, scores from whichever
-    term sheets have data, and the annual summary from BROADSHEET.
-    """
-    session = forms.ChoiceField(label="Academic Session")
-    workbook_file = forms.FileField(label="Workbook (.xlsx)")
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        from .models import AcademicSession
-        self.fields["session"].choices = [
-            (s.id, s.label) for s in AcademicSession.objects.all()
-        ]
-
-    def clean_workbook_file(self):
-        f = self.cleaned_data["workbook_file"]
-        if not f.name.lower().endswith(".xlsx"):
-            raise forms.ValidationError("Please upload a .xlsx workbook file.")
-        return f
 
 
 class PromotionResultForm(forms.Form):

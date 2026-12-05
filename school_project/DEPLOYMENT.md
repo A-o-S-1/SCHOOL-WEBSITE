@@ -12,7 +12,7 @@ minimizes risk:
 
 1. **Days 1–3: Choose hosting, provision Postgres, point the domain** (steps 1–3 below). Domain DNS propagation can take hours, so start this immediately even if nothing else is ready.
 2. **Days 3–5: Deploy the code with demo/seed data still in place**, run through the full verification checklist (step 8) against that demo data first. It's much easier to spot a bug in a placeholder result than to debug live while parents are watching.
-3. **Days 5–10: Import real data** (step 7b) — one class/arm workbook at a time, checking each prints correctly before moving to the next. This is naturally the slowest step; budget the most time here.
+3. **Days 5–10: Enter real data** (step 7b) — use authorized manual registration and Django Admin result entry, checking each record and print before moving to the next.
 4. **Days 10–12: Create IT staff accounts**, test dashboard access and print a small set of real results before wider use.
 5. **Days 12–14: Final full verification pass, then publish results and announce the site.** Keep the old system available in parallel for a few days as a fallback in case something unexpected comes up.
 
@@ -37,8 +37,8 @@ host you choose — keep it, you need it in step 4.
 ## 2b. Check whether your host's file storage is actually permanent
 
 **This matters a lot for you specifically**, since you'll have real
-uploaded content: student passport photos, staff photos, gallery photos,
-and the result workbooks you import. Django stores these as ordinary
+uploaded content: student passport photos, staff photos and gallery photos.
+Django stores these as ordinary
 files on disk (`MEDIA_ROOT`), which works perfectly — **as long as that
 disk survives a redeploy.**
 
@@ -91,16 +91,55 @@ python manage.py migrate
 python manage.py createsuperuser
 ```
 
-The results migration creates the `IT Staff` group and grants it only the
-student-results dashboard permission. It does not change or delete student,
-class, term, session, or result records. No new Render environment variables
-are required.
+Migration `0005` adds session-specific student enrollments, per-session/class
+admission-number sequences, an optional stable school Student ID, and the
+narrow `register_students` permission. It removes global uniqueness from the
+legacy `Student.admission_number` field but preserves its existing values.
+It does not create active enrollments from legacy `Student.current_class` or
+`Student.admission_number` snapshots. Instead, it records every existing
+student in the Enrollment Reconciliation Issues admin report, including
+inactive students and records with missing placement data. Verify the
+appropriate session class and admission number against a trusted register
+before creating an enrollment. Existing Student and result records remain
+unchanged. No new Render environment variables are required.
+
+Before production migration, take a Supabase backup and test on staging.
+Reconcile all reported records against the correct session registers. Older
+per-session numbers are not present in the old schema; recover them only from
+trusted historical registers and review them before importing. Do not assume a
+student's latest `current_class` describes any previous session. Assign
+`results.register_students` only to approved registrar accounts/groups; IT
+Staff receives registration access through its existing dashboard permission.
 
 On Render, run `python manage.py migrate --noinput` from the service Shell
 before releasing the new code, or configure it as the service's pre-deploy
 command if that feature is available on your plan. The existing `build.sh`
 continues to install dependencies and run `collectstatic`; no database
 connection or storage settings need to change.
+
+### Migration rollback and recovery
+
+Migration `0005` is additive, but reversing it is not a substitute for a data
+restore. Reversal removes session enrollment, admission-sequence,
+reconciliation, and stable-Student-ID schema; it may also encounter live data
+created after the forward migration. If duplicate or conflicting legacy
+`Student.admission_number` values exist, restoring the original global
+uniqueness constraint can fail. Migration `0007` and `0008` enforce
+reconciliation resolution, constraints, and triggers and must be reversed only
+by a planned migration procedure.
+
+For a future failed deployment:
+
+1. Stop writes and take an application-consistent database backup.
+2. Prefer deploying the previous application code and restoring from that
+   backup over reversing migrations with live reconciliation or enrollment
+   data.
+3. If a forward-only schema fix is required, create a new forward migration
+   after reviewing backup data; do not edit migration `0005`, `0006`, `0007`,
+   or `0008` after they have been applied.
+4. Test reversal and restoration against a disposable staging copy first.
+5. Document which records changed and verify students, enrollments, results,
+   and reconciliation issues after restoration.
 
 Then load starter content (real school info + placeholder demo entries
 you'll replace via `/admin/`):
@@ -176,13 +215,11 @@ current session. Do this **on the production database, after deploying
 but before announcing the site**, in this order:
 
 1. Log into `/admin/` with the real superuser account (not the demo one).
-2. For each class/arm workbook, use `/staff/upload-workbook/` — this creates
-   every student in the REGISTER sheet automatically, then writes
-   whatever term sheets are present. Repeat once per class/arm.
-3. After all classes are in, run `python manage.py recalculate_positions`
-   once to make sure every class's rankings reflect the complete data
-   (the upload does this per-upload already, but one final pass after
-   *all* classes exist is a good sanity check).
+2. Create students and verified session enrolments through `/staff/register-student/`
+   or the authorized Django Admin registration workflow.
+3. Enter result data through authorized Django Admin/manual result controls.
+   After all classes are complete, run `python manage.py recalculate_positions`
+   once as a sanity check.
 4. In Django Admin, create each IT account and assign it to the `IT Staff`
   group. Do not mark the account as staff or superuser; the dashboard
   permission is sufficient and does not grant Django Admin access.
@@ -197,7 +234,7 @@ Django Admin access.
 production database.** Those are for local development only — they
 create fictional students, sample news, and placeholder staff entries
 that have no business on the live site. On production, only ever run
-`migrate` and then enter real data through the admin/workbook uploads.
+`migrate` and then enter real data through authorized manual registration and Django Admin result controls.
 
 ## 8. Verify before telling anyone the site is live
 
