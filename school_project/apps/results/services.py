@@ -202,24 +202,12 @@ def phase2_subject_names_for_classroom(classroom):
     )
 
 
-@transaction.atomic
-def allocate_enrollment_subjects(enrollment):
-    """Allocate subjects once for an enrollment and never rewrite existing rows."""
+def _resolve_phase2_subjects(classroom):
+    """Validate classroom support and return ordered Phase 2 Subject rows."""
     from apps.academics.models import Subject
-    from .models import EnrollmentSubjectOffering
 
-    existing = EnrollmentSubjectOffering.objects.filter(
-        enrollment=enrollment
-    ).exists()
-    if existing:
-        return list(
-            EnrollmentSubjectOffering.objects.filter(
-                enrollment=enrollment
-            ).select_related("subject")
-        )
-
-    names = phase2_subject_names_for_classroom(enrollment.classroom)
-    level = "junior" if enrollment.classroom.level.lower().startswith("jss") else "senior"
+    names = phase2_subject_names_for_classroom(classroom)
+    level = "junior" if classroom.level.lower().startswith("jss") else "senior"
     subjects = list(
         Subject.objects.filter(
             name__in=names,
@@ -232,15 +220,33 @@ def allocate_enrollment_subjects(enrollment):
         raise ValidationError(
             "The subject catalogue is incomplete. Missing: " + ", ".join(missing)
         )
-
     by_name = {subject.name: subject for subject in subjects}
+    return [by_name[name] for name in names]
+
+
+@transaction.atomic
+def allocate_enrollment_subjects(enrollment):
+    """Allocate subjects once for an enrollment and never rewrite existing rows."""
+    from .models import EnrollmentSubjectOffering
+
+    existing = EnrollmentSubjectOffering.objects.filter(
+        enrollment=enrollment
+    ).exists()
+    if existing:
+        return list(
+            EnrollmentSubjectOffering.objects.filter(
+                enrollment=enrollment
+            ).select_related("subject")
+        )
+
+    ordered_subjects = _resolve_phase2_subjects(enrollment.classroom)
     offerings = [
         EnrollmentSubjectOffering(
             enrollment=enrollment,
-            subject=by_name[name],
+            subject=subject,
             status="offered",
         )
-        for name in names
+        for subject in ordered_subjects
     ]
     EnrollmentSubjectOffering.objects.bulk_create(
         offerings,
@@ -251,6 +257,62 @@ def allocate_enrollment_subjects(enrollment):
             enrollment=enrollment
         ).select_related("subject")
     )
+
+
+@transaction.atomic
+def allocate_enrollments_subjects_bulk(enrollments, classroom):
+    """Allocate subjects in bulk for enrollments lacking offerings, preserving existing rows."""
+    if not enrollments:
+        return 0
+
+    for enrollment in enrollments:
+        if enrollment.classroom_id != classroom.pk:
+            raise ValidationError(
+                "Bulk subject allocation requires all enrollments to belong to the selected class."
+            )
+
+    enrollment_ids = [enrollment.pk for enrollment in enrollments]
+    already_allocated_ids = set(
+        EnrollmentSubjectOffering.objects.filter(
+            enrollment_id__in=enrollment_ids
+        )
+        .order_by()
+        .values_list("enrollment_id", flat=True)
+        .distinct()
+    )
+    target_enrollments = [
+        enrollment
+        for enrollment in enrollments
+        if enrollment.pk not in already_allocated_ids
+    ]
+    if not target_enrollments:
+        return 0
+
+    ordered_subjects = _resolve_phase2_subjects(classroom)
+    if TermResult.objects.filter(
+        student_id__in=[enrollment.student_id for enrollment in target_enrollments],
+        term__session_id=target_enrollments[0].academic_session_id,
+        is_published=True,
+    ).exists():
+        raise ValidationError(
+            "Subject offerings are frozen after a term result for an enrollment is published."
+        )
+
+    offerings = [
+        EnrollmentSubjectOffering(
+            enrollment=enrollment,
+            subject=subject,
+            status="offered",
+        )
+        for enrollment in target_enrollments
+        for subject in ordered_subjects
+    ]
+    EnrollmentSubjectOffering.objects.bulk_create(
+        offerings,
+        ignore_conflicts=True,
+        batch_size=500,
+    )
+    return len(offerings)
 
 
 def _sequence_from_admission_number(admission_number, class_code):
@@ -358,17 +420,43 @@ def create_student_enrollment(
     return enrollment, True
 
 
+def _resolve_matching_issue(issue, enrollment, resolved_at, resolved_by):
+    if issue.academic_session_id is None:
+        return False
+    if issue.academic_session_id != enrollment.academic_session_id:
+        return False
+    if issue.legacy_classroom_id is None:
+        return False
+    if issue.legacy_classroom_id != enrollment.classroom_id:
+        return False
+    if (
+        issue.legacy_admission_number
+        and issue.legacy_admission_number.strip().upper()
+        != enrollment.admission_number.strip().upper()
+    ):
+        return False
+    issue.verified_enrollment = enrollment
+    issue.is_resolved = True
+    issue.resolved_at = resolved_at
+    issue.resolved_by = resolved_by
+    issue.save(update_fields=[
+        "verified_enrollment",
+        "is_resolved",
+        "resolved_at",
+        "resolved_by",
+    ])
+    return True
+
+
 def reconcile_enrollment_issue(enrollment, resolved_by=None):
     """Link a verified session enrollment to its reconciliation issue and
     record the actor and resolution time. It never creates or guesses an
     enrollment for an unresolved issue."""
-    if not enrollment:
+    if not enrollment or resolved_by is None:
         return
     from .models import EnrollmentReconciliationIssue
 
-    if resolved_by is None:
-        return
-
+    now = timezone.now()
     issues = EnrollmentReconciliationIssue.objects.filter(
         student=enrollment.student,
         is_resolved=False,
@@ -377,30 +465,32 @@ def reconcile_enrollment_issue(enrollment, resolved_by=None):
         "legacy_classroom",
     )
     for issue in issues:
-        if issue.academic_session_id is None:
-            continue
-        if issue.academic_session_id != enrollment.academic_session_id:
-            continue
-        if issue.legacy_classroom_id is None:
-            continue
-        if issue.legacy_classroom_id != enrollment.classroom_id:
-            continue
-        if (
-            issue.legacy_admission_number
-            and issue.legacy_admission_number.strip().upper()
-            != enrollment.admission_number.strip().upper()
-        ):
-            continue
-        issue.verified_enrollment = enrollment
-        issue.is_resolved = True
-        issue.resolved_at = timezone.now()
-        issue.resolved_by = resolved_by
-        issue.save(update_fields=[
-            "verified_enrollment",
-            "is_resolved",
-            "resolved_at",
-            "resolved_by",
-        ])
+        _resolve_matching_issue(issue, enrollment, now, resolved_by)
+
+
+def reconcile_enrollment_issues_bulk(enrollments, resolved_by=None):
+    """Link verified session enrollments to any matching unresolved issues in one query."""
+    if not enrollments or resolved_by is None:
+        return 0
+    from .models import EnrollmentReconciliationIssue
+
+    enrollments_by_student = {
+        enrollment.student_id: enrollment for enrollment in enrollments
+    }
+    now = timezone.now()
+    resolved_count = 0
+    issues = EnrollmentReconciliationIssue.objects.filter(
+        student_id__in=enrollments_by_student.keys(),
+        is_resolved=False,
+    ).select_related(
+        "academic_session",
+        "legacy_classroom",
+    )
+    for issue in issues:
+        enrollment = enrollments_by_student.get(issue.student_id)
+        if enrollment and _resolve_matching_issue(issue, enrollment, now, resolved_by):
+            resolved_count += 1
+    return resolved_count
 
 
 def ordinal(n):

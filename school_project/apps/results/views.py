@@ -11,6 +11,7 @@ from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
+from django.db.models.functions import Upper
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
@@ -513,22 +514,15 @@ class StudentCSVRegistrationView(View):
             )
             return render(request, self.template_name, {"form": form})
 
-        preview_rows = []
-        errors = []
+        parsed_entries = []
+        candidate_ids = []
         seen_ids = set()
         row_count = 0
-        next_number = 1
-        sequence_state = services.AdmissionNumberSequence.objects.filter(
-            academic_session=session,
-            classroom=classroom,
-        ).first()
-        if sequence_state:
-            next_number = sequence_state.next_number
 
         for row_number, raw_row in enumerate(reader, start=2):
             row_count += 1
             if row_count > 500:
-                errors.append("CSV exceeds the 500-row limit.")
+                parsed_entries.append(("error", "CSV exceeds the 500-row limit."))
                 break
             row = {
                 str(key).strip().lower().replace("-", "_").replace(" ", "_"):
@@ -537,27 +531,71 @@ class StudentCSVRegistrationView(View):
                 if key is not None
             }
             student_id = row.get("school_student_id", "").strip().upper()
-            surname = row.get("surname", "").strip()
-            first_name = row.get("first_name", "").strip()
             if not student_id:
-                errors.append(f"Row {row_number}: School Student ID is required.")
+                parsed_entries.append(("error", f"Row {row_number}: School Student ID is required."))
                 continue
             row_gender = row.get("gender", "").upper()
             if row_gender and row_gender not in {"M", "F"}:
-                errors.append(f"Row {row_number}: gender must be M or F.")
+                parsed_entries.append(("error", f"Row {row_number}: gender must be M or F."))
                 continue
             if row.get("date_of_birth"):
                 try:
                     datetime.date.fromisoformat(row["date_of_birth"])
                 except ValueError:
-                    errors.append(f"Row {row_number}: invalid date_of_birth.")
+                    parsed_entries.append(("error", f"Row {row_number}: invalid date_of_birth."))
                     continue
             if student_id in seen_ids:
-                errors.append(f"Row {row_number}: duplicate School Student ID '{student_id}'.")
+                parsed_entries.append(("error", f"Row {row_number}: duplicate School Student ID '{student_id}'."))
                 continue
             seen_ids.add(student_id)
+            candidate_ids.append(student_id)
+            parsed_entries.append(("row", row_number, student_id, row))
 
-            matches = list(Student.objects.filter(school_student_id__iexact=student_id)[:2])
+        students_by_upper_id = {}
+        if candidate_ids:
+            for student in (
+                Student.objects.annotate(upper_school_student_id=Upper("school_student_id"))
+                .filter(upper_school_student_id__in=candidate_ids)
+                .order_by("pk")
+            ):
+                key = (student.school_student_id or "").upper()
+                students_by_upper_id.setdefault(key, []).append(student)
+
+        unique_student_pks = [
+            matches[0].pk
+            for matches in students_by_upper_id.values()
+            if len(matches) == 1
+        ]
+        enrollments_by_student_id = {}
+        if unique_student_pks:
+            enrollments_by_student_id = {
+                enrollment.student_id: enrollment
+                for enrollment in StudentEnrollment.objects.filter(
+                    student_id__in=unique_student_pks,
+                    academic_session=session,
+                )
+            }
+
+        preview_rows = []
+        errors = []
+        next_number = 1
+        sequence_state = services.AdmissionNumberSequence.objects.filter(
+            academic_session=session,
+            classroom=classroom,
+        ).first()
+        if sequence_state:
+            next_number = sequence_state.next_number
+        class_code = None
+
+        for entry in parsed_entries:
+            if entry[0] == "error":
+                errors.append(entry[1])
+                continue
+            _, row_number, student_id, row = entry
+            surname = row.get("surname", "").strip()
+            first_name = row.get("first_name", "").strip()
+
+            matches = students_by_upper_id.get(student_id, [])
             if len(matches) > 1:
                 errors.append(
                     f"Row {row_number}: School Student ID '{student_id}' is ambiguous."
@@ -579,10 +617,7 @@ class StudentCSVRegistrationView(View):
                         f"Row {row_number}: {', '.join(conflicts)} conflict with existing Student ID '{student_id}'."
                     )
                     continue
-                existing_enrollment = StudentEnrollment.objects.filter(
-                    student=student,
-                    academic_session=session,
-                ).first()
+                existing_enrollment = enrollments_by_student_id.get(student.pk)
                 if existing_enrollment and existing_enrollment.classroom_id != classroom.pk:
                     errors.append(
                         f"Row {row_number}: Student '{student_id}' already has an enrollment in another class for this session."
@@ -598,7 +633,8 @@ class StudentCSVRegistrationView(View):
                             f"Row {row_number}: admission-number sequence is exhausted."
                         )
                         continue
-                    class_code = services.classroom_name_to_code(classroom)
+                    if class_code is None:
+                        class_code = services.classroom_name_to_code(classroom)
                     preview_number = f"MDS{class_code}{next_number:03d}"
                     next_number += 1
                     action = "existing student"
@@ -614,7 +650,8 @@ class StudentCSVRegistrationView(View):
                         f"Row {row_number}: admission-number sequence is exhausted."
                     )
                     continue
-                class_code = services.classroom_name_to_code(classroom)
+                if class_code is None:
+                    class_code = services.classroom_name_to_code(classroom)
                 preview_number = f"MDS{class_code}{next_number:03d}"
                 action = "new student"
                 next_number += 1
@@ -740,34 +777,134 @@ class StudentCSVRegistrationConfirmView(View):
         errors = []
         created_count = 0
         enrollment_count = 0
-        seen_student_ids = set()
         try:
             with transaction.atomic():
-                needs_admission_numbers = any(
-                    row.get("action") != "reuse" for row in payload["rows"]
-                )
-                if needs_admission_numbers:
-                    sequence_state = services.AdmissionNumberSequence.objects.select_for_update().filter(
-                        academic_session=session,
-                        classroom=classroom,
-                    ).first()
-                    current_next_number = sequence_state.next_number if sequence_state else 1
-                    if current_next_number != payload["starting_next_number"]:
-                        raise ValidationError(
-                            "The class admission-number sequence changed after preview. Upload and preview the CSV again."
-                        )
-                for row in payload["rows"]:
+                rows = payload["rows"]
+                seen_student_ids = set()
+                snapshot_pks = []
+                all_student_ids = []
+                for row in rows:
                     student_id = row["school_student_id"]
                     if student_id in seen_student_ids:
                         raise ValidationError(
                             f"Duplicate School Student ID '{student_id}' in the confirmed preview."
                         )
                     seen_student_ids.add(student_id)
+                    all_student_ids.append(student_id)
+                    snapshot = row.get("existing_student_snapshot")
+                    if snapshot is not None and snapshot.get("pk") is not None:
+                        snapshot_pks.append(snapshot["pk"])
+
+                needs_admission_numbers = any(
+                    row.get("action") != "reuse" for row in rows
+                )
+                sequence_state = None
+                class_code = None
+                taken_admission_numbers = set()
+                taken_sequences = set()
+                next_seq = 1
+                if needs_admission_numbers:
+                    sequence_state = services.AdmissionNumberSequence.objects.select_for_update().filter(
+                        academic_session=session,
+                        classroom=classroom,
+                    ).first()
+                    if sequence_state is None:
+                        sequence_state, _ = services.AdmissionNumberSequence.objects.get_or_create(
+                            academic_session=session,
+                            classroom=classroom,
+                        )
+                        sequence_state = services.AdmissionNumberSequence.objects.select_for_update().get(
+                            pk=sequence_state.pk
+                        )
+                    if sequence_state.next_number != payload["starting_next_number"]:
+                        raise ValidationError(
+                            "The class admission-number sequence changed after preview. Upload and preview the CSV again."
+                        )
+                    class_code = services.classroom_name_to_code(classroom)
+                    for adm_no, seq in StudentEnrollment.objects.filter(
+                        academic_session=session,
+                        classroom=classroom,
+                    ).values_list("admission_number", "sequence"):
+                        if adm_no:
+                            taken_admission_numbers.add(adm_no)
+                        if seq is not None:
+                            taken_sequences.add(seq)
+                    next_seq = sequence_state.next_number
+
+                locked_students = []
+                if all_student_ids or snapshot_pks:
+                    student_filter = Q(upper_school_student_id__in=all_student_ids)
+                    if snapshot_pks:
+                        student_filter |= Q(pk__in=snapshot_pks)
+                    locked_students = list(
+                        Student.objects.select_for_update()
+                        .annotate(upper_school_student_id=Upper("school_student_id"))
+                        .filter(student_filter)
+                        .order_by("pk")
+                    )
+                students_by_pk = {student.pk: student for student in locked_students}
+                students_by_upper_id = {}
+                for student in locked_students:
+                    if student.school_student_id:
+                        students_by_upper_id.setdefault(
+                            student.school_student_id.upper(), []
+                        ).append(student)
+
+                existing_student_pks = [
+                    row["existing_student_snapshot"]["pk"]
+                    for row in rows
+                    if row.get("existing_student_snapshot") is not None
+                    and row["existing_student_snapshot"].get("pk") is not None
+                    and row["existing_student_snapshot"]["pk"] in students_by_pk
+                ]
+                existing_session_enrollments = {}
+                students_with_prior_enrollment = set()
+                if existing_student_pks:
+                    for enrollment in (
+                        StudentEnrollment.objects.select_for_update()
+                        .filter(student_id__in=existing_student_pks, academic_session=session)
+                        .order_by("pk")
+                    ):
+                        existing_session_enrollments[enrollment.student_id] = enrollment
+                    students_with_prior_enrollment = set(
+                        StudentEnrollment.objects.filter(student_id__in=existing_student_pks)
+                        .values_list("student_id", flat=True)
+                    )
+
+                def _allocate_next_number():
+                    nonlocal next_seq
+                    if sequence_state is None or class_code is None:
+                        raise ValidationError(
+                            "The class admission-number sequence changed after preview. Upload and preview the CSV again."
+                        )
+                    if next_seq > 999:
+                        raise ValidationError(
+                            f"Admission-number sequence for {classroom.name} in {session.label} is full (001–999)."
+                        )
+                    adm_no = f"MDS{class_code}{next_seq:03d}"
+                    while adm_no in taken_admission_numbers or next_seq in taken_sequences:
+                        next_seq += 1
+                        if next_seq > 999:
+                            raise ValidationError(
+                                f"Admission-number sequence for {classroom.name} in {session.label} is full (001–999)."
+                            )
+                        adm_no = f"MDS{class_code}{next_seq:03d}"
+                    allocated_seq = next_seq
+                    taken_admission_numbers.add(adm_no)
+                    taken_sequences.add(allocated_seq)
+                    next_seq += 1
+                    return adm_no, allocated_seq
+
+                new_students_pending = []
+                new_enrollments_existing_students = []
+                reused_enrollments = []
+                students_to_update = []
+
+                for row in rows:
+                    student_id = row["school_student_id"]
                     snapshot = row.get("existing_student_snapshot")
                     if snapshot is not None:
-                        student = Student.objects.select_for_update().filter(
-                            pk=snapshot.get("pk")
-                        ).first()
+                        student = students_by_pk.get(snapshot.get("pk"))
                         if student is None:
                             raise ValidationError(
                                 f"Row {row['row_number']}: the existing student record changed or was removed after preview."
@@ -781,11 +918,7 @@ class StudentCSVRegistrationConfirmView(View):
                             raise ValidationError(
                                 f"Row {row['row_number']}: Student ID changed after preview. Upload and preview the CSV again."
                             )
-                        matches = list(
-                            Student.objects.select_for_update().filter(
-                                school_student_id__iexact=student_id
-                            )[:2]
-                        )
+                        matches = students_by_upper_id.get(student_id.upper(), [])
                         if len(matches) != 1 or matches[0].pk != student.pk:
                             raise ValidationError(
                                 f"Row {row['row_number']}: Student ID '{student_id}' became ambiguous or changed after preview."
@@ -795,25 +928,46 @@ class StudentCSVRegistrationConfirmView(View):
                             raise ValidationError(
                                 f"Row {row['row_number']}: {', '.join(conflicts)} conflict with the existing student record."
                             )
-                        current_enrollment = StudentEnrollment.objects.select_for_update().filter(
-                            student=student,
-                            academic_session=session,
-                        ).first()
+                        current_enrollment = existing_session_enrollments.get(student.pk)
                         if _csv_enrollment_snapshot(current_enrollment) != row.get(
                             "existing_enrollment_snapshot"
                         ):
                             raise ValidationError(
                                 f"Row {row['row_number']}: the student's session enrollment changed after preview. Upload and preview the CSV again."
                             )
+                        if not student.is_active:
+                            raise ValidationError(
+                                f"Row {row['row_number']}: Student ID '{student_id}' is inactive."
+                            )
+                        if current_enrollment is not None:
+                            if current_enrollment.classroom_id != classroom.pk:
+                                raise ValidationError(
+                                    "This student already has an enrollment in this academic session. "
+                                    "Use an explicit correction workflow to change placement."
+                                )
+                            reused_enrollments.append(current_enrollment)
+                        else:
+                            adm_no, seq = _allocate_next_number()
+                            new_enrollments_existing_students.append(
+                                StudentEnrollment(
+                                    student=student,
+                                    academic_session=session,
+                                    classroom=classroom,
+                                    admission_number=adm_no,
+                                    sequence=seq,
+                                    enrollment_type="imported",
+                                    created_by=request.user,
+                                )
+                            )
+                            if student.pk not in students_with_prior_enrollment:
+                                student.current_class = classroom
+                                student.admission_number = adm_no
+                                students_to_update.append(student)
                     else:
-                        if Student.objects.select_for_update().filter(
-                            school_student_id__iexact=student_id
-                        ).exists():
+                        if students_by_upper_id.get(student_id.upper()):
                             raise ValidationError(
                                 f"Row {row['row_number']}: Student ID '{student_id}' was registered after preview. Upload and preview the CSV again."
                             )
-                        student = None
-                    if student is None:
                         if not row["surname"] or not row["first_name"]:
                             raise ValidationError(
                                 f"Row {row['row_number']}: Surname and First Name are required."
@@ -831,7 +985,8 @@ class StudentCSVRegistrationConfirmView(View):
                             raise ValidationError(
                                 f"Row {row['row_number']}: gender must be M or F."
                             )
-                        student = Student.objects.create(
+                        adm_no, seq = _allocate_next_number()
+                        student = Student(
                             school_student_id=student_id,
                             first_name=row["first_name"],
                             middle_name=row["middle_name"],
@@ -840,39 +995,62 @@ class StudentCSVRegistrationConfirmView(View):
                             date_of_birth=dob,
                             guardian_name=row["guardian_name"],
                             guardian_phone=row["guardian_phone"],
+                            current_class=classroom,
+                            admission_number=adm_no,
                         )
-                        created_count += 1
-                    elif not student.is_active:
-                        raise ValidationError(
-                            f"Row {row['row_number']}: Student ID '{student_id}' is inactive."
-                        )
-                    else:
-                        if not student.is_active:
-                            raise ValidationError(
-                                f"Row {row['row_number']}: Student ID '{student_id}' is inactive."
-                            )
+                        new_students_pending.append((student, adm_no, seq))
 
-                    had_prior_enrollment = StudentEnrollment.objects.filter(
-                        student=student
-                    ).exists()
-                    enrollment, enrollment_created = services.create_student_enrollment(
-                        student,
-                        session,
-                        classroom,
+                if new_students_pending:
+                    Student.objects.bulk_create(
+                        [student for student, _, _ in new_students_pending],
+                        batch_size=500,
+                    )
+                    created_count = len(new_students_pending)
+
+                new_enrollments_new_students = [
+                    StudentEnrollment(
+                        student=student,
+                        academic_session=session,
+                        classroom=classroom,
+                        admission_number=adm_no,
+                        sequence=seq,
                         enrollment_type="imported",
                         created_by=request.user,
                     )
-                    services.allocate_enrollment_subjects(enrollment)
-                    services.reconcile_enrollment_issue(
-                        enrollment,
+                    for student, adm_no, seq in new_students_pending
+                ]
+                all_new_enrollments = (
+                    new_enrollments_existing_students + new_enrollments_new_students
+                )
+                if sequence_state is not None and all_new_enrollments:
+                    sequence_state.next_number = next_seq
+                    sequence_state.save(update_fields=["next_number"])
+
+                if all_new_enrollments:
+                    StudentEnrollment.objects.bulk_create(
+                        all_new_enrollments,
+                        batch_size=500,
+                    )
+                    enrollment_count = len(all_new_enrollments)
+
+                if students_to_update:
+                    Student.objects.bulk_update(
+                        students_to_update,
+                        ["current_class", "admission_number"],
+                        batch_size=500,
+                    )
+
+                all_enrollments = reused_enrollments + all_new_enrollments
+                services.allocate_enrollments_subjects_bulk(all_enrollments, classroom)
+
+                existing_student_enrollments = (
+                    reused_enrollments + new_enrollments_existing_students
+                )
+                if existing_student_enrollments:
+                    services.reconcile_enrollment_issues_bulk(
+                        existing_student_enrollments,
                         resolved_by=request.user,
                     )
-                    if enrollment_created:
-                        enrollment_count += 1
-                    if not had_prior_enrollment:
-                        student.current_class = classroom
-                        student.admission_number = enrollment.admission_number
-                        student.save(update_fields=["current_class", "admission_number"])
         except (ValidationError, IntegrityError) as exc:
             if hasattr(exc, "messages"):
                 errors.extend(exc.messages)

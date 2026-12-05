@@ -2094,6 +2094,432 @@ class Phase2CSVRegistrationTests(TestCase):
         from apps.results.models import Student
         self.assertFalse(Student.objects.filter(school_student_id="CSV-NEW").exists())
 
+    def test_multi_student_batch_preview_and_confirm_uses_bounded_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from apps.results.models import (
+            AdmissionNumberSequence,
+            EnrollmentSubjectOffering,
+            Student,
+            StudentEnrollment,
+        )
+
+        self.client.force_login(self.registrar)
+        header = (
+            "school_student_id,surname,first_name,middle_name,"
+            "gender,date_of_birth,guardian_name,guardian_phone\n"
+        )
+        small_rows = "".join(
+            f"QSMALL-{i:03d},Surname{i},First{i},,M,,Guardian,0800000000\n"
+            for i in range(1, 11)
+        )
+        large_rows = "".join(
+            f"QLARGE-{i:03d},Surname{i},First{i},,F,,Guardian,0800000000\n"
+            for i in range(1, 51)
+        )
+
+        with CaptureQueriesContext(connection) as small_preview_queries:
+            small_preview = self._upload(header + small_rows)
+        self.assertEqual(small_preview.status_code, 200)
+        small_token = small_preview.context["confirmation_token"]
+        with CaptureQueriesContext(connection) as small_confirm_queries:
+            small_confirm = self.client.post(
+                reverse("results:bulk_register_confirm"),
+                {"confirmation_token": small_token},
+            )
+        self.assertContains(small_confirm, "10 student(s) created")
+
+        with CaptureQueriesContext(connection) as large_preview_queries:
+            large_preview = self._upload(header + large_rows)
+        self.assertEqual(large_preview.status_code, 200)
+        large_token = large_preview.context["confirmation_token"]
+        with CaptureQueriesContext(connection) as large_confirm_queries:
+            large_confirm = self.client.post(
+                reverse("results:bulk_register_confirm"),
+                {"confirmation_token": large_token},
+            )
+        self.assertContains(large_confirm, "50 student(s) created")
+
+        self.assertLessEqual(len(large_preview_queries), 25)
+        self.assertLessEqual(len(large_confirm_queries), 35)
+        self.assertLessEqual(len(large_preview_queries), len(small_preview_queries))
+        self.assertLessEqual(
+            abs(len(large_confirm_queries) - len(small_confirm_queries)),
+            5,
+        )
+        self.assertEqual(Student.objects.count(), 60)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                academic_session=self.session, classroom=self.jss1a
+            ).count(),
+            60,
+        )
+        self.assertEqual(EnrollmentSubjectOffering.objects.count(), 60 * 16)
+        sequence = AdmissionNumberSequence.objects.get(
+            academic_session=self.session, classroom=self.jss1a
+        )
+        self.assertEqual(sequence.next_number, 61)
+        last_enrollment = StudentEnrollment.objects.get(
+            student__school_student_id="QLARGE-050",
+            academic_session=self.session,
+        )
+        self.assertEqual(last_enrollment.admission_number, "MDSJ1A060")
+
+    def test_reprocessing_existing_students_preserves_identity_enrollments_and_offerings(self):
+        from apps.results import services
+        from apps.results.models import (
+            AcademicSession,
+            AdmissionNumberSequence,
+            EnrollmentSubjectOffering,
+            Student,
+            StudentEnrollment,
+        )
+
+        self.client.force_login(self.registrar)
+        prior_session = AcademicSession.objects.create(
+            label="2025/2026",
+            start_date=datetime.date(2025, 9, 1),
+            end_date=datetime.date(2026, 7, 31),
+        )
+        reused_student = Student.objects.create(
+            school_student_id="CSV-REUSE-01",
+            first_name="Chidi",
+            middle_name="Kelechi",
+            last_name="Eze",
+            gender="M",
+            date_of_birth=datetime.date(2012, 3, 14),
+            guardian_name="Mr Eze",
+            guardian_phone="08011112222",
+            current_class=self.jss1a,
+            admission_number="MDSJ1A001",
+        )
+        reused_enrollment, _ = services.create_student_enrollment(
+            reused_student, self.session, self.jss1a
+        )
+        offerings = services.allocate_enrollment_subjects(reused_enrollment)
+        custom_offering = offerings[0]
+        custom_offering.status = "not_offered"
+        custom_offering.save(update_fields=["status", "updated_at"])
+
+        promoted_student = Student.objects.create(
+            school_student_id="CSV-PROMOTE-01",
+            first_name="Ngozi",
+            middle_name="Amaka",
+            last_name="Obi",
+            gender="F",
+            guardian_name="Mrs Obi",
+            guardian_phone="08033334444",
+            current_class=self.jss1a,
+            admission_number="LEGACY-PROMOTE-1",
+        )
+        services.create_student_enrollment(promoted_student, prior_session, self.jss1a)
+
+        response = self._upload(
+            "school_student_id,surname,first_name,middle_name,gender,date_of_birth,guardian_name,guardian_phone\n"
+            "CSV-REUSE-01,Eze,Chidi,,,,,\n"
+            "CSV-PROMOTE-01,Obi,Ngozi,,,,,\n"
+        )
+        self.assertEqual(response.status_code, 200)
+        token = response.context["confirmation_token"]
+
+        confirm = self.client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": token},
+        )
+        self.assertContains(confirm, "0 student(s) created; 1 enrollment(s) created")
+
+        # Token is single-use: replaying it must redirect without creating duplicates.
+        replay = self.client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": token},
+        )
+        self.assertEqual(replay.status_code, 302)
+
+        reused_student.refresh_from_db()
+        promoted_student.refresh_from_db()
+        self.assertEqual(reused_student.middle_name, "Kelechi")
+        self.assertEqual(reused_student.guardian_name, "Mr Eze")
+        self.assertEqual(reused_student.guardian_phone, "08011112222")
+        self.assertEqual(promoted_student.middle_name, "Amaka")
+        self.assertEqual(promoted_student.guardian_phone, "08033334444")
+        # Prior-session student keeps historical snapshot admission_number on Student.
+        self.assertEqual(promoted_student.admission_number, "LEGACY-PROMOTE-1")
+
+        self.assertEqual(
+            Student.objects.filter(school_student_id="CSV-REUSE-01").count(), 1
+        )
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                student=reused_student, academic_session=self.session
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            EnrollmentSubjectOffering.objects.filter(enrollment=reused_enrollment).count(),
+            16,
+        )
+        custom_offering.refresh_from_db()
+        self.assertEqual(custom_offering.status, "not_offered")
+
+        promoted_enrollment = StudentEnrollment.objects.get(
+            student=promoted_student, academic_session=self.session
+        )
+        self.assertEqual(promoted_enrollment.admission_number, "MDSJ1A002")
+        self.assertEqual(promoted_enrollment.subject_offerings.count(), 16)
+        self.assertEqual(
+            AdmissionNumberSequence.objects.get(
+                academic_session=self.session, classroom=self.jss1a
+            ).next_number,
+            3,
+        )
+
+    def test_confirm_rolls_back_entire_batch_when_late_row_conflicts(self):
+        from apps.results.models import (
+            AdmissionNumberSequence,
+            EnrollmentSubjectOffering,
+            Student,
+            StudentEnrollment,
+        )
+
+        self.client.force_login(self.registrar)
+        response = self._upload(
+            "school_student_id,surname,first_name\n"
+            "CSV-ATOMIC-1,One,Ada\n"
+            "CSV-ATOMIC-2,Two,Bola\n"
+            "CSV-ATOMIC-3,Three,Chike\n"
+        )
+        token = response.context["confirmation_token"]
+        Student.objects.create(
+            school_student_id="CSV-ATOMIC-3",
+            first_name="Chike",
+            last_name="Three",
+        )
+
+        confirm = self.client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": token},
+        )
+        self.assertContains(confirm, "was registered after preview")
+        self.assertFalse(Student.objects.filter(school_student_id="CSV-ATOMIC-1").exists())
+        self.assertFalse(Student.objects.filter(school_student_id="CSV-ATOMIC-2").exists())
+        self.assertEqual(
+            StudentEnrollment.objects.filter(academic_session=self.session).count(), 0
+        )
+        self.assertEqual(EnrollmentSubjectOffering.objects.count(), 0)
+        self.assertFalse(
+            AdmissionNumberSequence.objects.filter(
+                academic_session=self.session, classroom=self.jss1a
+            ).exists()
+        )
+
+    def test_jss_and_ss_arms_receive_exact_subjects_and_admission_numbers_via_csv(self):
+        from apps.results import services
+        from apps.results.models import ClassRoom, StudentEnrollment
+
+        self.client.force_login(self.registrar)
+        jss1b = ClassRoom.objects.create(name="JSS1B", level="jss1", arm="B")
+        jss1c = ClassRoom.objects.create(name="JSS1C", level="jss1", arm="C")
+        ss1a = ClassRoom.objects.create(name="SS1A", level="ss1", arm="A")
+        ss1b = ClassRoom.objects.create(name="SS1B", level="ss1", arm="B")
+
+        cases = [
+            (jss1b, "MDSJ1B001", set(services.JUNIOR_PHASE2_SUBJECTS)),
+            (jss1c, "MDSJ1C001", set(services.JUNIOR_PHASE2_SUBJECTS)),
+            (ss1a, "MDSS1A001", set(services.SCIENCE_PHASE2_SUBJECTS)),
+            (ss1b, "MDSS1B001", set(services.HUMANITIES_PHASE2_SUBJECTS)),
+        ]
+        for classroom, expected_number, expected_subjects in cases:
+            student_id = f"CSV-{classroom.name}-01"
+            preview = self._upload(
+                "school_student_id,surname,first_name\n"
+                f"{student_id},Student,{classroom.name}\n",
+                classroom=classroom,
+            )
+            self.assertEqual(preview.status_code, 200)
+            token = preview.context["confirmation_token"]
+            confirm = self.client.post(
+                reverse("results:bulk_register_confirm"),
+                {"confirmation_token": token},
+            )
+            self.assertContains(confirm, "1 student(s) created")
+            enrollment = StudentEnrollment.objects.get(
+                student__school_student_id=student_id,
+                academic_session=self.session,
+            )
+            self.assertEqual(enrollment.admission_number, expected_number)
+            self.assertEqual(
+                {o.subject.name for o in enrollment.subject_offerings.select_related("subject")},
+                expected_subjects,
+            )
+
+    def test_bulk_allocation_respects_published_result_freeze_and_leaves_scores_untouched(self):
+        from django.core.exceptions import ValidationError
+        from apps.results import services
+        from apps.results.models import ResultEntry, Student, Term, TermResult
+
+        term = Term.objects.create(session=self.session, name="first")
+        student = Student.objects.create(
+            school_student_id="CSV-PUBLISHED-LEGACY",
+            first_name="Published",
+            last_name="Legacy",
+        )
+        enrollment, _ = services.create_student_enrollment(
+            student, self.session, self.jss1a
+        )
+        TermResult.objects.create(
+            student=student,
+            term=term,
+            overall_total=90,
+            average=90,
+            is_published=True,
+        )
+        with self.assertRaises(ValidationError):
+            services.allocate_enrollments_subjects_bulk([enrollment], self.jss1a)
+        self.assertFalse(enrollment.subject_offerings.exists())
+        self.assertFalse(ResultEntry.objects.filter(student=student).exists())
+
+
+class Phase2CSVRegistrationPostgresTests(TransactionTestCase):
+    @skipUnless(
+        connection.vendor == "postgresql",
+        "PostgreSQL concurrency and trigger checks require a PostgreSQL test database",
+    )
+    def test_postgresql_concurrent_csv_confirmations_serialize_without_duplicate_numbers(self):
+        from django.contrib.auth.models import Group, Permission, User
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from apps.results.models import AcademicSession, ClassRoom, Student, StudentEnrollment
+
+        registrar_group, _ = Group.objects.get_or_create(name="Phase2 PG Registrars")
+        registrar_group.permissions.add(Permission.objects.get(codename="register_students"))
+        user_a = User.objects.create_user(username="pg-reg-a", password="long-test-password")
+        user_b = User.objects.create_user(username="pg-reg-b", password="long-test-password")
+        user_a.groups.add(registrar_group)
+        user_b.groups.add(registrar_group)
+
+        session = AcademicSession.objects.create(
+            label="2026/2027",
+            start_date=datetime.date(2026, 9, 1),
+            end_date=datetime.date(2027, 7, 31),
+            is_current=True,
+        )
+        jss1a = ClassRoom.objects.create(name="JSS1A", level="jss1", arm="A")
+
+        def make_preview_token(username, prefix):
+            client = Client()
+            client.force_login(User.objects.get(username=username))
+            rows = ["school_student_id,surname,first_name"] + [
+                f"{prefix}-{i:02d},Surname{i},First{i}" for i in range(1, 6)
+            ]
+            upload = SimpleUploadedFile(
+                f"{prefix}.csv",
+                ("\n".join(rows) + "\n").encode("utf-8"),
+                content_type="text/csv",
+            )
+            resp = client.post(
+                reverse("results:bulk_register"),
+                {
+                    "academic_session": session.pk,
+                    "classroom": jss1a.pk,
+                    "csv_file": upload,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            return client, resp.context["confirmation_token"]
+
+        client_a, token_a = make_preview_token("pg-reg-a", "PGA")
+        client_b, token_b = make_preview_token("pg-reg-b", "PGB")
+
+        barrier = threading.Barrier(2)
+        results = []
+
+        def confirm_batch(client, token):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                resp = client.post(
+                    reverse("results:bulk_register_confirm"),
+                    {"confirmation_token": token},
+                )
+                results.append(resp.content.decode("utf-8"))
+            finally:
+                close_old_connections()
+
+        t1 = threading.Thread(target=confirm_batch, args=(client_a, token_a))
+        t2 = threading.Thread(target=confirm_batch, args=(client_b, token_b))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        successes = [html for html in results if "5 student(s) created" in html]
+        stale_rejections = [
+            html for html in results if "admission-number sequence changed after preview" in html
+        ]
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(stale_rejections), 1)
+        self.assertEqual(Student.objects.count(), 5)
+        numbers = sorted(
+            StudentEnrollment.objects.filter(
+                academic_session=session, classroom=jss1a
+            ).values_list("admission_number", flat=True)
+        )
+        self.assertEqual(
+            numbers,
+            ["MDSJ1A001", "MDSJ1A002", "MDSJ1A003", "MDSJ1A004", "MDSJ1A005"],
+        )
+
+    @skipUnless(
+        connection.vendor == "postgresql",
+        "PostgreSQL trigger checks require a PostgreSQL test database",
+    )
+    def test_postgresql_bulk_csv_confirm_enforces_offering_triggers(self):
+        from django.contrib.auth.models import Group, Permission, User
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.db import IntegrityError, transaction
+        from apps.results.models import AcademicSession, ClassRoom, StudentEnrollment
+
+        registrar_group, _ = Group.objects.get_or_create(name="Phase2 PG Trigger Reg")
+        registrar_group.permissions.add(Permission.objects.get(codename="register_students"))
+        user = User.objects.create_user(username="pg-trig-reg", password="long-test-password")
+        user.groups.add(registrar_group)
+
+        session = AcademicSession.objects.create(
+            label="2026/2027",
+            start_date=datetime.date(2026, 9, 1),
+            end_date=datetime.date(2027, 7, 31),
+            is_current=True,
+        )
+        ss1a = ClassRoom.objects.create(name="SS1A", level="ss1", arm="A")
+        client = Client()
+        client.force_login(user)
+        upload = SimpleUploadedFile(
+            "ss1a.csv",
+            b"school_student_id,surname,first_name\nPG-SS1A-1,Science,Student\n",
+            content_type="text/csv",
+        )
+        preview = client.post(
+            reverse("results:bulk_register"),
+            {"academic_session": session.pk, "classroom": ss1a.pk, "csv_file": upload},
+        )
+        confirm = client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": preview.context["confirmation_token"]},
+        )
+        self.assertContains(confirm, "1 student(s) created")
+        enrollment = StudentEnrollment.objects.get(student__school_student_id="PG-SS1A-1")
+        self.assertEqual(enrollment.subject_offerings.count(), 13)
+
+        humanities_only = Subject.objects.get(name="Literature", level="senior")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO results_enrollmentsubjectoffering "
+                        "(enrollment_id, subject_id, status, updated_at) "
+                        "VALUES (%s, %s, %s, CURRENT_TIMESTAMP)",
+                        [enrollment.pk, humanities_only.pk, "offered"],
+                    )
+
 
 class RecalculatePositionsServiceTests(TestCase):
     """Directly tests the shared ranking service in isolation from any view."""
