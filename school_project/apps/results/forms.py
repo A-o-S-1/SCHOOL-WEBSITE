@@ -1,6 +1,6 @@
 from django import forms
 
-from .models import Student, StudentEnrollment
+from .models import AcademicSession, ClassRoom, Student, StudentEnrollment
 
 
 class StaffDashboardFilterForm(forms.Form):
@@ -148,7 +148,7 @@ class MasterSheetForm(forms.Form):
         ("term", "Single Term"),
         ("session_cumulative", "Session Cumulative (Annual Broadsheet)"),
     ]
-    
+
     result_type = forms.ChoiceField(label="Result Type", choices=RESULT_TYPE_CHOICES, initial="term")
     term = forms.ChoiceField(label="Term", required=False)
     session = forms.ChoiceField(label="Session", required=False)
@@ -182,3 +182,55 @@ class PromotionResultForm(forms.Form):
         self.fields["classroom"].choices = [
             (c.id, c.name) for c in ClassRoom.objects.all()
         ]
+
+
+class PromotionPreviewForm(forms.Form):
+    source_session = forms.ModelChoiceField(queryset=AcademicSession.objects.none(), label="Completed academic session")
+    source_classroom = forms.ModelChoiceField(queryset=ClassRoom.objects.none(), label="Source class")
+    destination_session = forms.ModelChoiceField(queryset=AcademicSession.objects.none(), label="New academic session")
+
+    def __init__(self, *args, **kwargs):
+        from .models import AcademicSession, ClassRoom
+        super().__init__(*args, **kwargs)
+        self.fields["source_session"].queryset = AcademicSession.objects.order_by("-start_date")
+        self.fields["destination_session"].queryset = AcademicSession.objects.order_by("-start_date")
+        self.fields["source_classroom"].queryset = ClassRoom.objects.order_by("order", "name")
+
+    def clean(self):
+        cleaned = super().clean()
+        source = cleaned.get("source_session")
+        destination = cleaned.get("destination_session")
+        if source and destination and destination.start_date <= source.end_date:
+            self.add_error("destination_session", "Choose a session that starts after the completed session ends.")
+        return cleaned
+
+
+class PromotionDecisionOverrideForm(forms.Form):
+    outcome = forms.ChoiceField(choices=[
+        ("", "Select an outcome"),
+        ("promoted", "Promoted"),
+        ("promoted_on_trial", "Promoted on Trial"),
+        ("repeat", "Repeat"),
+        ("withdrawn", "Withdrawn"),
+        ("transferred", "Transferred"),
+        ("graduated", "Graduated"),
+    ])
+    destination_classroom = forms.ModelChoiceField(queryset=ClassRoom.objects.none(), required=False, label="Destination class")
+    reason = forms.CharField(widget=forms.Textarea(attrs={"rows": 2}), label="Reason for override")
+
+    def __init__(self, *args, **kwargs):
+        from .models import ClassRoom
+        super().__init__(*args, **kwargs)
+        self.fields["destination_classroom"].queryset = ClassRoom.objects.order_by("order", "name")
+
+    def clean(self):
+        cleaned = super().clean()
+        outcome = cleaned.get("outcome")
+        destination = cleaned.get("destination_classroom")
+        if outcome in {"promoted", "promoted_on_trial", "repeat"} and destination is None:
+            self.add_error("destination_classroom", "Select a destination class for this student.")
+        if outcome in {"withdrawn", "transferred", "graduated"} and destination is not None:
+            self.add_error("destination_classroom", "This outcome does not create an in-school destination enrollment.")
+        if not (cleaned.get("reason") or "").strip():
+            self.add_error("reason", "An override reason is required.")
+        return cleaned

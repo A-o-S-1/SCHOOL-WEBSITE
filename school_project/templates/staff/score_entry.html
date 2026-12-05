@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Online Score Entry — {{ school_info.school_name }}{% endblock %}
+{% block content %}
+<section class="container" style="padding:2.5rem 1rem;">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;align-items:center;">
+    <div>
+      <p class="eyebrow">{% if is_admin_entry %}Administrator Score Entry{% else %}Teacher Portal{% endif %}</p>
+      <h1>{{ assignment.classroom.name }} — {{ assignment.subject.name }}</h1>
+      <p>{{ assignment.academic_session.label }} · CA out of 30 · Examination out of 70</p>
+    </div>
+    {% if is_admin_entry %}<a class="btn btn--outline-dark" href="{% url 'staff:admin_score_assignments' %}">My score assignments</a>{% else %}<a class="btn btn--outline-dark" href="{% url 'staff:teacher_dashboard' %}">Teacher dashboard</a>{% endif %}
+  </div>
+
+  <form method="get" style="margin:1.5rem 0;display:flex;gap:.75rem;align-items:end;flex-wrap:wrap;">
+    <label for="term_id">Term</label>
+    <select id="term_id" name="term_id" required>
+      {% for item in terms %}<option value="{{ item.id }}" {% if item.id == selected_term.id %}selected{% endif %}>{{ item.get_name_display }}</option>{% endfor %}
+    </select>
+    <button class="btn btn--outline-dark" type="submit">Load term</button>
+  </form>
+
+  <div style="margin:1rem 0;padding:1rem;border:1px solid var(--border-color,#ddd);border-radius:8px;">
+    <strong>Score-entry rules</strong>
+    <ul style="margin:.5rem 0 0 1.2rem;">
+      <li>Enter CA (0–30) and Examination (0–70) for each student.</li>
+      <li>Both fields must be entered together. Leave both blank to save that student later.</li>
+      <li>Zero is a valid score. Not Offered students are excluded automatically.</li>
+      <li>Saving recalculates term totals but does not publish or finalise results.</li>
+      <li>Published student results are locked and cannot be edited here.</li>
+    </ul>
+    <p style="margin:.75rem 0 0;">Students with published results skipped: {{ published_count }}. Students excluded because the subject is not explicitly Offered: {{ excluded_count }}.</p>
+  </div>
+
+  {% if rows %}
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="term_id" value="{{ selected_term.id }}">
+    {{ formset.management_form }}
+    {% if formset.non_form_errors %}<div role="alert">{{ formset.non_form_errors }}</div>{% endif %}
+    <div style="overflow-x:auto;">
+      <table class="staff-results-table">
+        <thead><tr><th>#</th><th>Admission No.</th><th>Student</th><th>CA / 30</th><th>Exam / 70</th></tr></thead>
+        <tbody>
+        {% for row in rows %}
+          <tr>
+            <td>{{ forloop.counter }}</td>
+            <td>{{ row.enrollment.admission_number }}</td>
+            <td>{{ row.enrollment.student.full_name }}{{ row.form.student_id }}</td>
+            <td>{{ row.form.ca_score }}{% if row.form.ca_score.errors %}<div role="alert">{{ row.form.ca_score.errors }}</div>{% endif %}</td>
+            <td>{{ row.form.exam_score }}{% if row.form.exam_score.errors %}<div role="alert">{{ row.form.exam_score.errors }}</div>{% endif %}{{ row.form.non_field_errors }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:.75rem;margin-top:1.25rem;">
+      <button class="btn btn--primary" type="submit">Save scores</button>
+    </div>
+  </form>
+  {% else %}
+    <p>No editable students are available for this class, subject and term. Check that the students have active session enrolments and this subject is marked Offered.</p>
+  {% endif %}
+</section>
+{% endblock %}

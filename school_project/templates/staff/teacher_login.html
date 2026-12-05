@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Teacher Login — {{ school_info.school_name }}{% endblock %}
+{% block content %}
+<section class="container" style="max-width:520px;padding:3rem 1rem;">
+  <p class="eyebrow">Teacher Portal</p>
+  <h1>Teacher Login</h1>
+  <p>Sign in with the account provided by the school administrator.</p>
+  {% if form.errors %}<p class="alert alert--error" role="alert">The username or password is incorrect, or this account is not authorised for the teacher portal.</p>{% endif %}
+  <form method="post">
+    {% csrf_token %}
+    <div style="margin:1rem 0;"><label for="id_username">Username</label>{{ form.username }}</div>
+    <div style="margin:1rem 0;"><label for="id_password">Password</label>{{ form.password }}</div>
+    {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+    <button class="btn btn--accent" type="submit">Sign in</button>
+  </form>
+</section>
+{% endblock %}

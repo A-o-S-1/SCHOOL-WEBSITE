@@ -14,6 +14,7 @@ from django.utils import timezone
 
 from .models import (
     AdmissionNumberSequence,
+    AcademicSession,
     ClassRoom,
     EnrollmentSubjectOffering,
     ResultEntry,
@@ -330,7 +331,14 @@ def create_student_enrollment(
     created_by=None,
     admission_number=None,
 ):
-    """Create one immutable session placement and reserve its class sequence."""
+    """Create one immutable session placement and reserve its class sequence.
+
+    Lock the session/class scope as well as the student. Promotion confirmation
+    takes the same class lock before comparing its complete roster, preventing
+    supported enrolment writers from adding a phantom student mid-confirmation.
+    """
+    AcademicSession.objects.select_for_update().get(pk=academic_session.pk)
+    ClassRoom.objects.select_for_update().get(pk=classroom.pk)
     Student.objects.select_for_update().get(pk=student.pk)
     existing = StudentEnrollment.objects.select_for_update().filter(
         student=student, academic_session=academic_session
@@ -561,6 +569,74 @@ def recalculate_term_result_totals(student, term):
     term_result.is_incomplete = is_incomplete
     term_result.save(update_fields=["overall_total", "average", "is_incomplete"])
     return term_result
+
+
+def recalculate_term_result_totals_bulk(students, term):
+    """Recalculate a group of term summaries with bounded aggregate queries.
+
+    Caller must hold row locks for these students' TermResult records.
+    """
+    from django.db.models import Count, Exists, F, OuterRef, Q, Sum
+    from .models import TermResult
+
+    student_ids = sorted({student.pk for student in students})
+    if not student_ids:
+        return []
+
+    existing_ids = set(TermResult.objects.filter(
+        term=term, student_id__in=student_ids
+    ).values_list("student_id", flat=True))
+    missing = [
+        TermResult(student_id=student_id, term=term)
+        for student_id in student_ids if student_id not in existing_ids
+    ]
+    if missing:
+        TermResult.objects.bulk_create(missing, ignore_conflicts=True, batch_size=500)
+
+    summaries = list(TermResult.objects.select_for_update().filter(
+        term=term, student_id__in=student_ids
+    ).order_by("student_id"))
+    if any(row.is_published for row in summaries):
+        raise ValidationError("Published term results cannot be recalculated.")
+
+    enrollment_has_offerings = EnrollmentSubjectOffering.objects.filter(
+        enrollment__academic_session=term.session,
+        enrollment__student_id=OuterRef("student_id"),
+    )
+    matching_offered_subject = EnrollmentSubjectOffering.objects.filter(
+        enrollment__academic_session=term.session,
+        enrollment__student_id=OuterRef("student_id"),
+        subject_id=OuterRef("subject_id"), status="offered",
+    )
+    eligible_entries = ResultEntry.objects.filter(
+        term=term, student_id__in=student_ids,
+    ).annotate(
+        _has_offerings=Exists(enrollment_has_offerings),
+        _is_offered=Exists(matching_offered_subject),
+    ).filter(Q(_has_offerings=False) | Q(_is_offered=True))
+    score_totals = {row["student_id"]: row for row in eligible_entries.values(
+        "student_id"
+    ).annotate(
+        total=Sum(F("ca_score") + F("exam_score")), count=Count("pk")
+    )}
+    offered_counts = {row["enrollment__student_id"]: row["count"] for row in EnrollmentSubjectOffering.objects.filter(
+        enrollment__academic_session=term.session,
+        enrollment__student_id__in=student_ids, status="offered",
+    ).values("enrollment__student_id").annotate(count=Count("pk"))}
+
+    for summary in summaries:
+        aggregate = score_totals.get(summary.student_id, {})
+        count = aggregate.get("count", 0) or 0
+        total = aggregate.get("total") or 0
+        offered_count = offered_counts.get(summary.student_id, 0)
+        incomplete = bool(offered_count and count < offered_count)
+        summary.overall_total = None if incomplete else total
+        summary.average = None if incomplete or not count else round(total / count, 1)
+        summary.is_incomplete = incomplete
+    TermResult.objects.bulk_update(
+        summaries, ["overall_total", "average", "is_incomplete"], batch_size=500
+    )
+    return summaries
 
 
 def recalculate_positions_for_term(term):

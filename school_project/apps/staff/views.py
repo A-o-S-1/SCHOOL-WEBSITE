@@ -1,6 +1,24 @@
+from django.contrib import messages
+from django.contrib.auth import logout
+from django.contrib.auth.decorators import login_required
+from django.contrib.auth.views import LoginView, PasswordChangeDoneView, PasswordChangeView
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
+from django.forms import formset_factory
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse, reverse_lazy
+from django.utils.decorators import method_decorator
 from django.views.generic import ListView
 
-from .models import StaffMember
+from apps.results.models import (
+    AcademicSession, EnrollmentSubjectOffering, ResultEntry, ResultEntryAudit,
+    StudentEnrollment, Term, TermResult,
+)
+from apps.results.services import recalculate_term_result_totals_bulk
+from .forms import AdminSelfAssignmentForm, ScoreInputForm, TeacherAuthenticationForm
+from .models import (
+    AdminScoreAssignment, ClassTeacherAssignment, StaffMember, TeachingAssignment,
+)
 
 
 class StaffDirectoryView(ListView):
@@ -22,3 +40,328 @@ class ManagementView(ListView):
 
     def get_queryset(self):
         return StaffMember.objects.filter(is_published=True, category="management")
+
+
+class TeacherLoginView(LoginView):
+    template_name = "staff/teacher_login.html"
+    authentication_form = TeacherAuthenticationForm
+
+    def get_success_url(self):
+        return reverse_lazy("staff:teacher_dashboard")
+
+    def form_invalid(self, form):
+        # Do not let a logged-in non-teacher remain authenticated through this portal.
+        if self.request.user.is_authenticated:
+            logout(self.request)
+        return super().form_invalid(form)
+
+
+def _teacher_profile(request):
+    if not request.user.is_authenticated:
+        return None
+    if request.user.is_staff or request.user.is_superuser:
+        raise PermissionDenied
+    if not request.user.groups.filter(name="Teachers").exists():
+        raise PermissionDenied
+    profile = StaffMember.objects.filter(
+        user=request.user, category="teaching"
+    ).first()
+    if profile is None:
+        raise PermissionDenied
+    return profile
+
+
+@login_required(login_url="staff:teacher_login")
+def teacher_dashboard(request):
+    profile = _teacher_profile(request)
+    teaching_assignments = TeachingAssignment.objects.filter(
+        teacher=profile, is_active=True, academic_session__is_current=True
+    ).select_related("academic_session", "classroom", "subject")
+    class_assignments = ClassTeacherAssignment.objects.filter(
+        teacher=profile, is_active=True, academic_session__is_current=True
+    ).select_related("academic_session", "classroom")
+    return render(request, "staff/teacher_dashboard.html", {
+        "teacher": profile,
+        "teaching_assignments": teaching_assignments,
+        "class_assignments": class_assignments,
+    })
+
+
+@method_decorator(login_required(login_url="staff:teacher_login"), name="dispatch")
+class TeacherPasswordChangeView(PasswordChangeView):
+    template_name = "staff/teacher_password_change.html"
+    success_url = reverse_lazy("staff:teacher_password_change_done")
+
+    def dispatch(self, request, *args, **kwargs):
+        _teacher_profile(request)
+        return super().dispatch(request, *args, **kwargs)
+
+
+@method_decorator(login_required(login_url="staff:teacher_login"), name="dispatch")
+class TeacherPasswordChangeDoneView(PasswordChangeDoneView):
+    template_name = "staff/teacher_password_change_done.html"
+
+    def dispatch(self, request, *args, **kwargs):
+        _teacher_profile(request)
+        return super().dispatch(request, *args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 — online score entry
+# ---------------------------------------------------------------------------
+
+ScoreInputFormSet = formset_factory(
+    ScoreInputForm, extra=0, max_num=500, validate_max=True,
+)
+
+
+def _admin_score_entry_allowed(user):
+    return bool(
+        user.is_authenticated
+        and user.is_active
+        and user.is_staff
+        and user.has_perm("staff.manage_admin_score_assignments")
+    )
+
+
+def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=False):
+    """Resolve an assignment on every request; never trust a posted assignment scope."""
+    if assignment_kind == "teacher":
+        profile = _teacher_profile(request)
+        queryset = TeachingAssignment.objects.filter(
+            pk=assignment_id, teacher=profile, is_active=True,
+            academic_session__is_current=True,
+        ).select_related("academic_session", "classroom", "subject", "teacher")
+    else:
+        if not _admin_score_entry_allowed(request.user):
+            raise PermissionDenied
+        queryset = AdminScoreAssignment.objects.filter(
+            pk=assignment_id, user=request.user, is_active=True,
+            academic_session__is_current=True,
+        ).select_related("academic_session", "classroom", "subject", "user")
+    if lock:
+        queryset = queryset.select_for_update()
+    return get_object_or_404(queryset)
+
+
+def _score_roster(assignment, term):
+    """Only active enrolments with an explicit Offered row enter the score grid."""
+    enrollments = StudentEnrollment.objects.filter(
+        academic_session=assignment.academic_session,
+        classroom=assignment.classroom,
+        status="active",
+        student__is_active=True,
+    ).select_related("student").order_by("student__last_name", "student__first_name")
+    offered_ids = EnrollmentSubjectOffering.objects.filter(
+        enrollment__in=enrollments,
+        subject=assignment.subject,
+        status="offered",
+    ).values_list("enrollment_id", flat=True)
+    offered_enrollments = list(enrollments.filter(pk__in=offered_ids))
+    published_student_ids = set(TermResult.objects.filter(
+        term=term,
+        student_id__in=[row.student_id for row in offered_enrollments],
+        is_published=True,
+    ).values_list("student_id", flat=True))
+    editable = [row for row in offered_enrollments if row.student_id not in published_student_ids]
+    return editable, len(offered_enrollments) - len(editable)
+
+
+def _score_entry_page(request, assignment_kind, assignment_id):
+    assignment = _resolve_score_assignment(request, assignment_kind, assignment_id)
+    terms = Term.objects.filter(session=assignment.academic_session).order_by("name")
+    requested_term_id = request.POST.get("term_id") if request.method == "POST" else request.GET.get("term_id")
+    if requested_term_id:
+        term = get_object_or_404(terms, pk=requested_term_id)
+    else:
+        term = terms.filter(is_current=True).first() or terms.first()
+    if term is None:
+        messages.error(request, "No terms have been configured for this academic session.")
+        return redirect("staff:teacher_dashboard" if assignment_kind == "teacher" else "staff:admin_score_assignments")
+
+    roster, published_count = _score_roster(assignment, term)
+    existing = {
+        entry.student_id: entry
+        for entry in ResultEntry.objects.filter(
+            term=term, subject=assignment.subject,
+            student_id__in=[row.student_id for row in roster],
+        )
+    }
+    initial = [{
+        "student_id": enrollment.student_id,
+        "ca_score": existing[enrollment.student_id].ca_score if enrollment.student_id in existing else None,
+        "exam_score": existing[enrollment.student_id].exam_score if enrollment.student_id in existing else None,
+    } for enrollment in roster]
+
+    if request.method == "POST":
+        formset = ScoreInputFormSet(request.POST, initial=initial, prefix="scores")
+        if formset.is_valid():
+            expected_ids = {row.student_id for row in roster}
+            submitted_ids = [form.cleaned_data["student_id"] for form in formset.forms]
+            if len(submitted_ids) != len(set(submitted_ids)) or set(submitted_ids) != expected_ids:
+                formset._non_form_errors = formset.error_class([
+                    "The student list changed or was altered. Reload the page and try again."
+                ])
+            else:
+                try:
+                    saved_count = 0
+                    with transaction.atomic():
+                        # Lock and re-check the assignment scope at commit time.
+                        assignment = _resolve_score_assignment(
+                            request, assignment_kind, assignment_id, lock=True
+                        )
+                        # Lock the exact session enrolments before revalidating the roster.
+                        locked_enrollments = list(StudentEnrollment.objects.select_for_update().filter(
+                            academic_session=assignment.academic_session,
+                            classroom=assignment.classroom,
+                            student_id__in=expected_ids,
+                            status="active",
+                        ).select_related("student").order_by("student_id"))
+                        current_roster, _ = _score_roster(assignment, term)
+                        current_ids = {row.student_id for row in current_roster}
+                        if current_ids != expected_ids:
+                            raise ValidationError("The class roster or publication state changed. Reload before saving.")
+
+                        # Create missing summary rows, then lock every affected
+                        # TermResult in deterministic order. The Admin publication
+                        # action uses the same lock protocol.
+                        existing_summary_ids = set(TermResult.objects.filter(
+                            term=term, student_id__in=expected_ids
+                        ).values_list("student_id", flat=True))
+                        missing_summaries = [
+                            TermResult(student_id=student_id, term=term)
+                            for student_id in expected_ids - existing_summary_ids
+                        ]
+                        if missing_summaries:
+                            TermResult.objects.bulk_create(
+                                missing_summaries, ignore_conflicts=True, batch_size=500
+                            )
+                        locked_summaries = list(TermResult.objects.select_for_update().filter(
+                            term=term, student_id__in=expected_ids
+                        ).order_by("student_id"))
+                        if any(row.is_published for row in locked_summaries):
+                            raise ValidationError("A student's result was published while this page was open. No scores were saved; reload the page.")
+
+                        existing_entries = {row.student_id: row for row in ResultEntry.objects.select_for_update().filter(
+                            term=term, subject=assignment.subject, student_id__in=expected_ids
+                        ).order_by("student_id")}
+                        enrollment_by_student = {row.student_id: row for row in locked_enrollments}
+                        changed_entries, audit_events, new_entries, updated_entries = [], [], [], []
+                        for form in formset.forms:
+                            data = form.cleaned_data
+                            ca, exam = data["ca_score"], data["exam_score"]
+                            if ca is None and exam is None:
+                                continue
+                            student_id = data["student_id"]
+                            entry = existing_entries.get(student_id)
+                            if entry is None:
+                                entry = ResultEntry(
+                                    student_id=student_id, term=term, subject=assignment.subject,
+                                    ca_score=ca, exam_score=exam,
+                                )
+                                new_entries.append(entry)
+                                action, previous_ca, previous_exam = "created", None, None
+                            else:
+                                previous_ca, previous_exam = entry.ca_score, entry.exam_score
+                                if previous_ca == ca and previous_exam == exam:
+                                    continue
+                                entry.ca_score, entry.exam_score = ca, exam
+                                updated_entries.append(entry)
+                                action = "updated"
+                            changed_entries.append(entry)
+                            audit_events.append(ResultEntryAudit(
+                                result_entry=entry, actor=request.user, action=action,
+                                source=assignment_kind, previous_ca_score=previous_ca,
+                                previous_exam_score=previous_exam, new_ca_score=ca,
+                                new_exam_score=exam,
+                            ))
+
+                        if new_entries:
+                            ResultEntry.objects.bulk_create(new_entries, batch_size=500)
+                        if updated_entries:
+                            ResultEntry.objects.bulk_update(
+                                updated_entries, ["ca_score", "exam_score"], batch_size=500
+                            )
+                        if audit_events:
+                            ResultEntryAudit.objects.bulk_create(audit_events, batch_size=500)
+                        if changed_entries:
+                            recalculate_term_result_totals_bulk(
+                                [enrollment_by_student[row.student_id].student for row in changed_entries],
+                                term,
+                            )
+                        saved_count = len(changed_entries)
+                    if saved_count:
+                        messages.success(request, f"Saved scores for {saved_count} student(s). Term totals were recalculated; results remain unpublished.")
+                    else:
+                        messages.info(request, "No scores were changed. Enter both CA and Exam scores for at least one student.")
+                    target = reverse(
+                        "staff:teacher_score_entry" if assignment_kind == "teacher" else "staff:admin_score_entry",
+                        kwargs={"assignment_id": assignment_id},
+                    )
+                    return redirect(f"{target}?term_id={term.pk}")
+                except (ValidationError, PermissionDenied) as exc:
+                    messages.error(request, str(exc))
+                except IntegrityError:
+                    messages.error(request, "The score save conflicted with a concurrent update or a protected result. No changes were committed; reload and try again.")
+        else:
+            messages.error(request, "Please correct the score-entry errors below. No scores were saved.")
+    else:
+        formset = ScoreInputFormSet(initial=initial, prefix="scores")
+
+    rows = [{"enrollment": enrollment, "form": form}
+            for enrollment, form in zip(roster, formset.forms)]
+    return render(request, "staff/score_entry.html", {
+        "assignment": assignment,
+        "terms": terms,
+        "selected_term": term,
+        "rows": rows,
+        "formset": formset,
+        "published_count": published_count,
+        "excluded_count": StudentEnrollment.objects.filter(
+            academic_session=assignment.academic_session,
+            classroom=assignment.classroom,
+            status="active", student__is_active=True,
+        ).count() - len(roster) - published_count,
+        "is_admin_entry": assignment_kind == "admin",
+    })
+
+
+@login_required(login_url="staff:teacher_login")
+def teacher_score_entry(request, assignment_id):
+    if request.user.is_staff or request.user.is_superuser:
+        raise PermissionDenied
+    return _score_entry_page(request, "teacher", assignment_id)
+
+
+@login_required(login_url="admin:login")
+def admin_score_assignments(request):
+    if not _admin_score_entry_allowed(request.user):
+        raise PermissionDenied
+    if request.method == "POST" and request.POST.get("deactivate_id"):
+        assignment = get_object_or_404(
+            AdminScoreAssignment, pk=request.POST["deactivate_id"], user=request.user, is_active=True
+        )
+        assignment.is_active = False
+        assignment.save(update_fields=["is_active", "updated_at"])
+        messages.success(request, "Your score-entry assignment has been deactivated.")
+        return redirect("staff:admin_score_assignments")
+
+    form = AdminSelfAssignmentForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        assignment = form.save(commit=False)
+        assignment.user = request.user
+        assignment.full_clean()
+        assignment.save()
+        messages.success(request, "You have assigned this class and subject to yourself for score entry.")
+        return redirect("staff:admin_score_assignments")
+    assignments = AdminScoreAssignment.objects.filter(
+        user=request.user, is_active=True, academic_session__is_current=True
+    ).select_related("academic_session", "classroom", "subject")
+    return render(request, "staff/admin_score_assignments.html", {
+        "form": form, "assignments": assignments,
+    })
+
+
+@login_required(login_url="admin:login")
+def admin_score_entry(request, assignment_id):
+    return _score_entry_page(request, "admin", assignment_id)

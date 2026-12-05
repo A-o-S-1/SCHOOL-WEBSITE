@@ -42,6 +42,7 @@
             <div class="staff-dashboard-actions">
                 <a href="{% url 'results:register_student' %}" class="btn btn--outline-dark">Register Student</a>
                 <a href="{% url 'results:bulk_register' %}" class="btn btn--outline-dark">Bulk Register (CSV)</a>
+                {% if perms.results.manage_promotions %}<a href="{% url 'results:promotion_workflow' %}" class="btn btn--outline-dark">Bulk Student Promotion</a>{% endif %}
             </div>
         </div>
 

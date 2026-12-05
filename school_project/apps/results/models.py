@@ -207,6 +207,7 @@ class StudentEnrollment(models.Model):
         ("new", "New admission"),
         ("returning", "Returning student"),
         ("promoted", "Promoted"),
+        ("repeating", "Repeating student"),
         ("manual", "Manual placement"),
         ("imported", "Workbook import"),
     ]
@@ -877,3 +878,267 @@ class SessionResult(models.Model):
 
     def __str__(self):
         return f"{self.student} — {self.session}"
+
+
+# ==============================================================================
+# Phase 3: Student promotion and new-session enrolment
+# ==============================================================================
+class PromotionBatch(models.Model):
+    """Audited preview/confirmation batch for end-of-session class promotion."""
+
+    STATUS_CHOICES = [
+        ("preview", "Preview"),
+        ("confirmed", "Confirmed"),
+        ("cancelled", "Cancelled"),
+    ]
+
+    source_session = models.ForeignKey(
+        AcademicSession,
+        on_delete=models.PROTECT,
+        related_name="outgoing_promotion_batches",
+    )
+    source_classroom = models.ForeignKey(
+        ClassRoom,
+        on_delete=models.PROTECT,
+        related_name="outgoing_promotion_batches",
+    )
+    destination_session = models.ForeignKey(
+        AcademicSession,
+        on_delete=models.PROTECT,
+        related_name="incoming_promotion_batches",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default="preview",
+    )
+    preview_digest = models.CharField(max_length=64, blank=True)
+    expires_at = models.DateTimeField()
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="created_promotion_batches",
+    )
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="confirmed_promotion_batches",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    confirmed_at = models.DateTimeField(blank=True, null=True)
+
+    total_students = models.PositiveIntegerField(default=0)
+    promoted_count = models.PositiveIntegerField(default=0)
+    trial_count = models.PositiveIntegerField(default=0)
+    repeat_count = models.PositiveIntegerField(default=0)
+    withdrawn_count = models.PositiveIntegerField(default=0)
+    transferred_count = models.PositiveIntegerField(default=0)
+    graduated_count = models.PositiveIntegerField(default=0)
+    attention_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "Promotion batch"
+        verbose_name_plural = "Promotion batches"
+        permissions = [
+            ("manage_promotions", "Can preview, approve, and confirm student promotions"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(source_session=models.F("destination_session")),
+                name="promotion_batch_distinct_sessions",
+            ),
+        ]
+
+    def __str__(self):
+        return (
+            f"{self.source_classroom} ({self.source_session} → {self.destination_session}) "
+            f"[{self.get_status_display()}]"
+        )
+
+
+class PromotionDecision(models.Model):
+    """Per-student promotion calculation, optional override, and destination enrolment."""
+
+    OUTCOME_CHOICES = [
+        ("promoted", "Promoted"),
+        ("promoted_on_trial", "Promoted on Trial"),
+        ("repeat", "Repeat"),
+        ("withdrawn", "Withdrawn"),
+        ("transferred", "Transferred"),
+        ("graduated", "Graduated"),
+        ("attention", "Requires Attention"),
+    ]
+
+    batch = models.ForeignKey(
+        PromotionBatch,
+        on_delete=models.CASCADE,
+        related_name="decisions",
+    )
+    student = models.ForeignKey(
+        Student,
+        on_delete=models.PROTECT,
+        related_name="promotion_decisions",
+    )
+    source_enrollment = models.ForeignKey(
+        StudentEnrollment,
+        on_delete=models.PROTECT,
+        related_name="outgoing_promotion_decisions",
+    )
+    source_admission_number = models.CharField(max_length=32)
+
+    first_term_total = models.DecimalField(max_digits=7, decimal_places=1, blank=True, null=True)
+    second_term_total = models.DecimalField(max_digits=7, decimal_places=1, blank=True, null=True)
+    third_term_total = models.DecimalField(max_digits=7, decimal_places=1, blank=True, null=True)
+    cumulative_total = models.DecimalField(max_digits=8, decimal_places=1, blank=True, null=True)
+    session_average = models.DecimalField(max_digits=9, decimal_places=2, blank=True, null=True)
+
+    original_outcome = models.CharField(
+        max_length=24,
+        choices=OUTCOME_CHOICES,
+        blank=True,
+    )
+    final_outcome = models.CharField(
+        max_length=24,
+        choices=OUTCOME_CHOICES,
+        blank=True,
+    )
+    requires_attention = models.BooleanField(default=False)
+    attention_reason = models.TextField(blank=True)
+
+    is_overridden = models.BooleanField(default=False)
+    override_reason = models.TextField(blank=True)
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="promotion_decisions_made",
+    )
+    decided_at = models.DateTimeField(blank=True, null=True)
+
+    destination_classroom = models.ForeignKey(
+        ClassRoom,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="incoming_promotion_decisions",
+    )
+    destination_enrollment = models.ForeignKey(
+        StudentEnrollment,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="incoming_promotion_decision",
+    )
+    destination_admission_number = models.CharField(max_length=32, blank=True)
+    snapshot_digest = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        ordering = ["student__last_name", "student__first_name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["batch", "student"],
+                name="unique_student_per_promotion_batch",
+            ),
+            models.UniqueConstraint(
+                fields=["batch", "source_enrollment"],
+                name="unique_source_enrollment_per_promotion_batch",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(is_overridden=False) | ~models.Q(override_reason=""),
+                name="promotion_override_requires_reason",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.is_overridden and not (self.override_reason or "").strip():
+            raise ValidationError("An override reason is required when overriding a promotion outcome.")
+        if self.source_enrollment_id and self.student_id and self.source_enrollment.student_id != self.student_id:
+            raise ValidationError("Promotion decision student must match the source enrollment student.")
+        if (
+            self.destination_enrollment_id
+            and self.student_id
+            and self.destination_enrollment.student_id != self.student_id
+        ):
+            raise ValidationError("Promotion decision student must match the destination enrollment student.")
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.student.full_name} — {self.get_final_outcome_display() or self.final_outcome}"
+
+
+class PromotionDecisionAudit(models.Model):
+    """Append-only history of administrator overrides to a promotion decision."""
+
+    decision = models.ForeignKey(
+        PromotionDecision, on_delete=models.PROTECT, related_name="audit_events"
+    )
+    previous_outcome = models.CharField(max_length=24, blank=True)
+    new_outcome = models.CharField(max_length=24)
+    previous_destination = models.CharField(max_length=40, blank=True)
+    new_destination = models.CharField(max_length=40, blank=True)
+    reason = models.TextField()
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="promotion_override_audits"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Promotion decision audit events are append-only.")
+        if not (self.reason or "").strip():
+            raise ValidationError("An audit reason is required.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Promotion decision audit events cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.decision_id}: {self.previous_outcome} → {self.new_outcome} ({self.created_at})"
+
+
+class ResultEntryAudit(models.Model):
+    """Immutable record of who entered or changed an online score."""
+
+    ACTION_CHOICES = [("created", "Created"), ("updated", "Updated")]
+    SOURCE_CHOICES = [("teacher", "Teacher Portal"), ("admin", "Administrator Portal")]
+
+    result_entry = models.ForeignKey(
+        ResultEntry, on_delete=models.PROTECT, related_name="score_audit_events"
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="score_entry_audit_events"
+    )
+    action = models.CharField(max_length=10, choices=ACTION_CHOICES)
+    source = models.CharField(max_length=10, choices=SOURCE_CHOICES)
+    previous_ca_score = models.DecimalField(max_digits=5, decimal_places=1, blank=True, null=True)
+    previous_exam_score = models.DecimalField(max_digits=5, decimal_places=1, blank=True, null=True)
+    new_ca_score = models.DecimalField(max_digits=5, decimal_places=1)
+    new_exam_score = models.DecimalField(max_digits=5, decimal_places=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Score-entry audit records are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Score-entry audit records cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.result_entry} — {self.action} by {self.actor}"

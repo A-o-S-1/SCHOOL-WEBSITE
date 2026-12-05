@@ -1,6 +1,7 @@
 import csv
 
 from django.contrib import admin, messages
+from django.db import transaction
 from django.db.models import F, Prefetch
 from django.http import HttpResponse
 from django.urls import reverse
@@ -17,11 +18,15 @@ from .models import (
     PsychomotorRating,
     PsychomotorSkill,
     ResultEntry,
+    ResultEntryAudit,
     SessionResult,
     Student,
     StudentEnrollment,
     Term,
     TermResult,
+    PromotionBatch,
+    PromotionDecision,
+    PromotionDecisionAudit,
 )
 
 
@@ -102,9 +107,15 @@ class TermAdmin(admin.ModelAdmin):
 
 @admin.register(ClassRoom)
 class ClassRoomAdmin(admin.ModelAdmin):
-    list_display = ("name", "level", "arm", "class_teacher", "student_count")
+    search_fields = ("name",)
+    list_display = ("name", "level", "arm", "legacy_class_teacher", "student_count")
     list_filter = ("level",)
+    readonly_fields = ("class_teacher",)
     ordering = ("order", "name")
+
+    @admin.display(description="Legacy class teacher (not session-specific)")
+    def legacy_class_teacher(self, obj):
+        return obj.class_teacher
 
     def student_count(self, obj):
         session = AcademicSession.objects.filter(is_current=True).first()
@@ -390,6 +401,17 @@ class ResultEntryAdmin(admin.ModelAdmin):
     )
     autocomplete_fields = ["student", "subject"]
 
+    def has_add_permission(self, request):
+        # Online score entry is the sole supported write path so actor/source
+        # audit events cannot be bypassed through the Django admin form.
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
     @admin.display(description="Student")
     def student_name(self, obj):
         return obj.student.full_name
@@ -439,21 +461,23 @@ class TermResultAdmin(admin.ModelAdmin):
         return format_html('<a href="{}" target="_blank">Print &rarr;</a>', url)
     print_link.short_description = "Print"
 
+    @transaction.atomic
     def publish_results(self, request, queryset):
-        incomplete_count = queryset.filter(is_incomplete=True).count()
-        updated = queryset.filter(is_incomplete=False).update(is_published=True)
+        # Match score entry's lock order: TermResult rows first, sorted by PK.
+        locked = list(queryset.select_for_update().order_by("pk"))
+        incomplete_count = sum(1 for row in locked if row.is_incomplete)
+        publish_ids = [row.pk for row in locked if not row.is_incomplete]
+        updated = TermResult.objects.filter(pk__in=publish_ids, is_incomplete=False).update(is_published=True)
         message = f"Published {updated} complete result(s)."
         if incomplete_count:
             message += f" {incomplete_count} incomplete result(s) were not published."
-        self.message_user(
-            request,
-            message,
-            messages.WARNING if incomplete_count else messages.SUCCESS,
-        )
+        self.message_user(request, message, messages.WARNING if incomplete_count else messages.SUCCESS)
     publish_results.short_description = "Publish selected results"
 
+    @transaction.atomic
     def unpublish_results(self, request, queryset):
-        updated = queryset.update(is_published=False)
+        locked = list(queryset.select_for_update().order_by("pk"))
+        updated = TermResult.objects.filter(pk__in=[row.pk for row in locked]).update(is_published=False)
         self.message_user(request, f"Unpublished {updated} result(s).", messages.SUCCESS)
     unpublish_results.short_description = "Unpublish selected results"
 
@@ -523,3 +547,72 @@ class SessionResultAdmin(admin.ModelAdmin):
         updated = queryset.update(is_published=False)
         self.message_user(request, f"Unpublished {updated} session result(s).", messages.SUCCESS)
     unpublish_session_results.short_description = "Unpublish selected session results"
+
+
+@admin.register(PromotionBatch)
+class PromotionBatchAdmin(admin.ModelAdmin):
+    list_display = ("id", "source_session", "source_classroom", "destination_session", "status", "total_students", "attention_count", "created_at", "confirmed_at")
+    list_filter = ("status", "source_session", "destination_session")
+    readonly_fields = ("preview_digest", "created_by", "confirmed_by", "created_at", "confirmed_at")
+    actions = []
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(PromotionDecision)
+class PromotionDecisionAdmin(admin.ModelAdmin):
+    list_display = ("student", "batch", "original_outcome", "final_outcome", "session_average", "destination_classroom", "is_overridden")
+    list_filter = ("final_outcome", "is_overridden", "requires_attention")
+    search_fields = ("student__first_name", "student__last_name", "student__school_student_id", "source_admission_number")
+    readonly_fields = ("batch", "student", "source_enrollment", "source_admission_number", "first_term_total", "second_term_total", "third_term_total", "cumulative_total", "session_average", "original_outcome", "snapshot_digest", "destination_enrollment", "destination_admission_number", "decided_by", "decided_at")
+    actions = []
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(PromotionDecisionAudit)
+class PromotionDecisionAuditAdmin(admin.ModelAdmin):
+    list_display = ("decision", "previous_outcome", "new_outcome", "previous_destination", "new_destination", "actor", "created_at")
+    list_filter = ("new_outcome", "created_at")
+    search_fields = ("decision__student__first_name", "decision__student__last_name", "reason", "actor__username")
+    readonly_fields = ("decision", "previous_outcome", "new_outcome", "previous_destination", "new_destination", "reason", "actor", "created_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ResultEntryAudit)
+class ResultEntryAuditAdmin(admin.ModelAdmin):
+    list_display = ("result_entry", "actor", "source", "action", "previous_ca_score", "previous_exam_score", "new_ca_score", "new_exam_score", "created_at")
+    list_filter = ("source", "action", "created_at")
+    search_fields = ("actor__username", "result_entry__student__first_name", "result_entry__student__last_name", "result_entry__subject__name")
+    readonly_fields = ("result_entry", "actor", "action", "source", "previous_ca_score", "previous_exam_score", "new_ca_score", "new_exam_score", "created_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Promotion Preview{% endblock %}
+{% block content %}
+<section class="container-fluid py-4">
+  <h1>Promotion Preview</h1>
+  <p><strong>Source:</strong> {{ batch.source_classroom }} — {{ batch.source_session }}</p>
+  <p><strong>Destination session:</strong> {{ batch.destination_session }} | <strong>Status:</strong> {{ batch.get_status_display }} | <strong>Expires:</strong> {{ batch.expires_at }}</p>
+  {% if batch.confirmed_at %}<p><strong>Confirmed by:</strong> {{ batch.confirmed_by }} | <strong>Confirmed at:</strong> {{ batch.confirmed_at }}</p>{% endif %}
+  {% if batch.status == "preview" and is_expired %}<p class="text-danger">This preview has expired. Create a fresh preview before confirming.</p>{% endif %}
+  {% if messages %}{% for message in messages %}<div class="alert alert-{{ message.tags|default:'info' }}">{{ message }}</div>{% endfor %}{% endif %}
+  <div class="table-responsive">
+    <table class="table table-bordered table-sm align-middle">
+      <thead><tr><th>Student</th><th>Previous admission no.</th><th>First</th><th>Second</th><th>Third</th><th>Cumulative</th><th>Average</th><th>Calculated</th><th>Approved outcome</th><th>Destination</th><th>New admission no.</th><th>Attention / override</th></tr></thead>
+      <tbody>
+      {% for item, override_form in rows %}
+        <tr>
+          <td>{{ item.student.full_name }}<br><small>{{ item.student.school_student_id }}</small></td>
+          <td>{{ item.source_admission_number }}</td>
+          <td>{{ item.first_term_total|default:"—" }}</td><td>{{ item.second_term_total|default:"—" }}</td><td>{{ item.third_term_total|default:"—" }}</td>
+          <td>{{ item.cumulative_total|default:"—" }}</td><td>{{ item.session_average|default:"—" }}</td>
+          <td>{{ item.get_original_outcome_display|default:"Requires attention" }}</td>
+          <td>{{ item.get_final_outcome_display|default:"—" }}</td>
+          <td>{{ item.destination_classroom|default:"—" }}</td><td>{{ item.destination_admission_number|default:"—" }}</td>
+          <td>
+            {% if item.requires_attention %}<strong class="text-danger">{{ item.attention_reason }}</strong>{% endif %}
+            {% if item.is_overridden %}<small>Latest override: {{ item.override_reason }} ({{ item.decided_by }} at {{ item.decided_at }})</small>{% endif %}
+            {% for audit in item.audit_events.all %}<small class="d-block">Audit: {{ audit.previous_outcome }} → {{ audit.new_outcome }} — {{ audit.reason }} ({{ audit.actor }} at {{ audit.created_at }})</small>{% endfor %}
+            {% if batch.status == "preview" %}
+              <details class="mt-2"><summary>Override decision</summary>
+                <form method="post" action="{% url 'results:promotion_decision_override' batch.pk item.pk %}">{% csrf_token %}
+                  <label>Outcome</label>{{ override_form.outcome }}
+                  <label>Destination class</label>{{ override_form.destination_classroom }}
+                  <label>Reason</label>{{ override_form.reason }}
+                  <button class="btn btn-sm btn-outline-primary mt-2" type="submit">Save override</button>
+                </form>
+              </details>
+            {% endif %}
+          </td>
+        </tr>
+      {% empty %}<tr><td colspan="12">No decisions found.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p>Promoted: {{ batch.promoted_count }} | Promoted on Trial: {{ batch.trial_count }} | Repeat: {{ batch.repeat_count }} | Withdrawn: {{ batch.withdrawn_count }} | Transferred: {{ batch.transferred_count }} | Graduated: {{ batch.graduated_count }} | Attention: {{ batch.attention_count }}</p>
+  <p><a class="btn btn-outline-secondary" href="{% url 'results:promotion_batch_export' batch.pk %}">Export Promotion Report (CSV)</a></p>
+  {% if batch.status == "preview" %}
+    <form method="post" action="{% url 'results:promotion_batch_confirm' batch.pk %}" onsubmit="return confirm('Confirm this promotion batch? New session enrolments and admission numbers will be created.');">{% csrf_token %}<button class="btn btn-success" type="submit" {% if not can_confirm %}disabled{% endif %}>Confirm Bulk Promotion</button></form>
+    <form method="post" action="{% url 'results:promotion_batch_cancel' batch.pk %}" class="mt-2">{% csrf_token %}<button class="btn btn-outline-secondary" type="submit">Cancel Preview</button></form>
+    {% if not can_confirm %}<p class="text-danger mt-2">Resolve all students requiring attention before confirming.</p>{% endif %}
+  {% endif %}
+</section>
+{% endblock %}

@@ -69,11 +69,10 @@ This document distinguishes existing functionality from proposed changes. Copilo
 | Result verification | Teachers verify subject scores; I.T. staff check completeness and data quality. |
 | Final approval | Administrator has final approval and publication authority. |
 | Printing | I.T. staff may print only published and unblocked results. |
-| Excel | Keep Excel import available alongside direct web entry. |
+| Spreadsheet handling | CSV is allowed only for bulk student registration. Score, term-result and BROADSHEET uploads are retired; preserve legitimate report exports. |
 
 ## 2.1 Policies requiring school confirmation
 
-- Promotion thresholds in the supplied workbook broadsheet: below 430 = REPEAT; below 500 = PROMOTED ON TRIAL; 500 or above = PROMOTED. Confirm the formula, denominator and applicability across all classes before implementing automated decisions.
 - The workbook filename indicates 2026/2027, while term worksheet headings in the supplied file indicate 2025/2026. Academic session labels must come from database selection, not hardcoded worksheet text.
 - The admission sequence is confirmed to be separate for each academic session and class; it starts at 001 for every new session/class.
 - Confirm exact teacher access boundaries: assigned class only, assigned subject only, or both. This specification recommends both class and subject assignment.
@@ -187,7 +186,7 @@ Authorised I.T. staff and administrators may propose/record a returning student'
 
 ## 7.3 Promotion thresholds
 
-The supplied workbook's BROADSHEET appears to use cumulative thresholds: below 430 = REPEAT; below 500 = PROMOTED ON TRIAL; 500 and above = PROMOTED. These are source-workbook observations, not yet approved production policy. Before implementation, confirm the total possible marks, number of subjects included, treatment of missing subjects, and whether thresholds differ by class/level. Store approved rules in configurable settings or a promotion-rule model rather than hardcoding them.
+The school has approved the supplied workbook's BROADSHEET policy: calculate each term's overall total from the student's Offered subjects, add First, Second and Third Term totals to obtain the session cumulative total, then divide by three for the session average. Below 430 = REPEAT; 430–499 inclusive = PROMOTED ON TRIAL; 500 and above = PROMOTED. The thresholds apply to the unrounded session average (the average of three term totals), not to a percentage out of 100 or to the cumulative sum; the stored average is retained to two decimal places to avoid rounding a below-threshold value up into a higher band. All three term results must be complete and published for an automatic decision. Not Offered subjects are excluded; a valid zero score in an Offered subject remains included. Missing, unpublished or incomplete results require an administrator's documented individual decision. A print/access block alone does not invalidate published scores for promotion. JSS3-to-SS1 destination arm selection and SS3 graduation require administrator review; Senior Secondary arm C remains unsupported.
 
 # 8. Teacher accounts and permissions
 

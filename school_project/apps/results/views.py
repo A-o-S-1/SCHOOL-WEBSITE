@@ -6,18 +6,20 @@ import datetime
 import hashlib
 import json
 
+from django.contrib import messages
 from django.contrib.auth.views import LoginView, LogoutView, redirect_to_login
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Prefetch, Q
 from django.db.models.functions import Upper
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.generic import TemplateView
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
 
 from . import services
 from .forms import (
@@ -26,6 +28,8 @@ from .forms import (
     StaffDashboardFilterForm,
     StudentEnrollmentForm,
     StudentCSVRegistrationForm,
+    PromotionPreviewForm,
+    PromotionDecisionOverrideForm,
 )
 from .models import (
     AcademicSession,
@@ -38,6 +42,9 @@ from .models import (
     EnrollmentSubjectOffering,
     Term,
     TermResult,
+    PromotionBatch,
+    PromotionDecision,
+    PromotionDecisionAudit,
 )
 from apps.academics.models import Subject
 
@@ -176,6 +183,17 @@ def registrar_required(view_func):
     return wrapped
 
 
+def promotion_manager_required(view_func):
+    @wraps(view_func)
+    def wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(request.get_full_path(), login_url=reverse("results:staff_login"))
+        if request.user.is_active and (request.user.is_superuser or request.user.has_perm("results.manage_promotions")):
+            return view_func(request, *args, **kwargs)
+        return redirect("results:access_denied")
+    return wrapped
+
+
 class StaffLoginView(LoginView):
     template_name = "results/staff/login.html"
     redirect_authenticated_user = True
@@ -187,6 +205,8 @@ class StaffLoginView(LoginView):
             return self.get_redirect_url() or reverse("results:staff_dashboard")
         if self.request.user.is_active and self.request.user.has_perm("results.register_students"):
             return reverse("results:register_student")
+        if self.request.user.is_active and self.request.user.has_perm("results.manage_promotions"):
+            return reverse("results:promotion_workflow")
         return reverse("results:access_denied")
 
 
@@ -779,6 +799,9 @@ class StudentCSVRegistrationConfirmView(View):
         enrollment_count = 0
         try:
             with transaction.atomic():
+                # Serialize CSV registration with promotion roster confirmation.
+                AcademicSession.objects.select_for_update().get(pk=session.pk)
+                ClassRoom.objects.select_for_update().get(pk=classroom.pk)
                 rows = payload["rows"]
                 seen_student_ids = set()
                 snapshot_pks = []
@@ -1347,3 +1370,198 @@ class PromotionResultView(View):
             "classroom": classroom,
             "promotions": promotions,
         })
+
+
+@method_decorator(promotion_manager_required, name="dispatch")
+class PromotionWorkflowView(View):
+    template_name = "results/staff/promotion_workflow.html"
+
+    def get(self, request):
+        form = PromotionPreviewForm()
+        return render(request, self.template_name, {"form": form})
+
+    def post(self, request):
+        from .promotion_services import create_promotion_preview
+        form = PromotionPreviewForm(request.POST)
+        if not form.is_valid():
+            return render(request, self.template_name, {"form": form}, status=400)
+        try:
+            batch = create_promotion_preview(
+                source_session=form.cleaned_data["source_session"],
+                source_classroom=form.cleaned_data["source_classroom"],
+                destination_session=form.cleaned_data["destination_session"],
+                user=request.user,
+            )
+        except ValidationError as exc:
+            form.add_error(None, exc.messages)
+            return render(request, self.template_name, {"form": form}, status=400)
+        return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+
+
+@method_decorator(promotion_manager_required, name="dispatch")
+class PromotionBatchDetailView(View):
+    template_name = "results/staff/promotion_batch_detail.html"
+
+    def get(self, request, batch_id):
+        batch = get_object_or_404(
+            PromotionBatch.objects.select_related("source_session", "source_classroom", "destination_session"),
+            pk=batch_id,
+        )
+        decisions = batch.decisions.select_related(
+            "student", "source_enrollment", "destination_classroom"
+        ).prefetch_related(
+            Prefetch("audit_events", queryset=PromotionDecisionAudit.objects.select_related("actor"))
+        ).order_by("student__last_name", "student__first_name")
+        rows = []
+        for item in decisions:
+            override_form = PromotionDecisionOverrideForm(initial={
+                "outcome": item.final_outcome if item.final_outcome != "attention" else item.original_outcome,
+                "destination_classroom": item.destination_classroom_id,
+            })
+            rows.append((item, override_form))
+        return render(request, self.template_name, {
+            "batch": batch, "decisions": decisions, "rows": rows,
+            "can_confirm": batch.status == "preview" and batch.expires_at > timezone.now() and not batch.decisions.filter(requires_attention=True).exists(),
+            "is_expired": batch.expires_at <= timezone.now(),
+        })
+
+
+@method_decorator(transaction.atomic, name="dispatch")
+@method_decorator(promotion_manager_required, name="dispatch")
+class PromotionDecisionOverrideView(View):
+    def post(self, request, batch_id, decision_id):
+        batch = get_object_or_404(PromotionBatch.objects.select_for_update(), pk=batch_id)
+        decision = get_object_or_404(PromotionDecision.objects.select_for_update(), pk=decision_id, batch=batch)
+        if batch.status != "preview" or batch.expires_at <= timezone.now():
+            messages.error(request, "This preview is no longer editable. Create a new promotion preview.")
+            return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+        form = PromotionDecisionOverrideForm(request.POST)
+        if not form.is_valid():
+            messages.error(request, "Please provide a valid outcome, destination class and override reason.")
+            return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+        outcome = form.cleaned_data["outcome"]
+        destination = form.cleaned_data["destination_classroom"]
+        if outcome == "graduated" and batch.source_classroom.level.lower() != "ss3":
+            messages.error(request, "Graduation can only be recorded for students completing SS 3.")
+            return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+        if outcome == "repeat" and destination.pk != batch.source_classroom_id:
+            messages.error(request, "A Repeat decision must retain the student's current class.")
+            return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+        if outcome in {"promoted", "promoted_on_trial"}:
+            source_level = batch.source_classroom.level
+            if source_level == "jss3":
+                valid_destination = destination.level == "ss1" and destination.arm.strip().upper() in {"A", "B"}
+            elif source_level == "ss3":
+                valid_destination = False
+            else:
+                expected = {"jss1": "jss2", "jss2": "jss3", "ss1": "ss2", "ss2": "ss3"}.get(source_level)
+                valid_destination = destination.level == expected and destination.arm.strip().upper() == batch.source_classroom.arm.strip().upper()
+            if not valid_destination:
+                messages.error(request, "The selected destination class is not a valid progression from the source class.")
+                return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+            if destination.level.startswith("ss") and destination.arm.strip().upper() == "C":
+                messages.error(request, "Senior Secondary arm C is not configured.")
+                return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+        else:
+            destination = None
+        previous_outcome = decision.final_outcome
+        previous_destination = decision.destination_classroom.name if decision.destination_classroom_id else ""
+        new_destination = destination.name if destination else ""
+        decision.final_outcome = outcome
+        decision.destination_classroom = destination
+        decision.requires_attention = False
+        decision.attention_reason = ""
+        decision.is_overridden = True
+        decision.override_reason = form.cleaned_data["reason"].strip()
+        decision.decided_by = request.user
+        decision.decided_at = timezone.now()
+        decision.save()
+        PromotionDecisionAudit.objects.create(
+            decision=decision,
+            previous_outcome=previous_outcome,
+            new_outcome=outcome,
+            previous_destination=previous_destination,
+            new_destination=new_destination,
+            reason=decision.override_reason,
+            actor=request.user,
+        )
+        from .promotion_services import refresh_promotion_counts
+        refresh_promotion_counts(batch)
+        messages.success(request, f"Updated {decision.student.full_name}'s promotion decision.")
+        return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+
+
+@method_decorator(promotion_manager_required, name="dispatch")
+class PromotionBatchConfirmView(View):
+    def post(self, request, batch_id):
+        from .promotion_services import confirm_promotion_batch
+        try:
+            batch = confirm_promotion_batch(batch_id=batch_id, user=request.user)
+        except ValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            return redirect("results:promotion_batch_detail", batch_id=batch_id)
+        except PromotionBatch.DoesNotExist:
+            raise Http404
+        except DatabaseError:
+            messages.error(request, "A database conflict prevented the promotion batch from completing. No changes were committed. Review the records and create a fresh preview.")
+            return redirect("results:promotion_batch_detail", batch_id=batch_id)
+        messages.success(request, f"Promotion batch confirmed. {batch.total_students} student decisions were processed.")
+        return redirect("results:promotion_batch_detail", batch_id=batch.pk)
+
+
+@method_decorator(transaction.atomic, name="dispatch")
+@method_decorator(promotion_manager_required, name="dispatch")
+class PromotionBatchCancelView(View):
+    def post(self, request, batch_id):
+        batch = get_object_or_404(PromotionBatch.objects.select_for_update(), pk=batch_id)
+        if batch.status == "preview":
+            batch.status = "cancelled"
+            batch.save(update_fields=["status"])
+            messages.success(request, "Promotion preview cancelled.")
+        return redirect("results:promotion_workflow")
+
+
+@method_decorator(promotion_manager_required, name="dispatch")
+class PromotionBatchCSVView(View):
+    def get(self, request, batch_id):
+        batch = get_object_or_404(PromotionBatch, pk=batch_id)
+        response = HttpResponse(content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="promotion-batch-{batch.pk}.csv"'
+        writer = csv.writer(response)
+        writer.writerow([
+            "Student", "Permanent Student ID", "Source Class", "Previous Admission Number",
+            "First Term Total", "Second Term Total", "Third Term Total", "Cumulative Total",
+            "Session Average", "Calculated Outcome", "Approved Outcome", "Destination Class",
+            "New Admission Number", "Override Reason", "Decision By", "Decision At",
+            "Batch Confirmed By", "Batch Confirmed At",
+        ])
+        def safe(value):
+            text = "" if value is None else str(value)
+            if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+                return "'" + text
+            return text
+        decisions = batch.decisions.select_related(
+            "student", "source_enrollment__classroom", "destination_classroom", "decided_by"
+        ).order_by("student__last_name", "student__first_name")
+        for item in decisions:
+            writer.writerow([safe(value) for value in [
+                item.student.full_name,
+                item.student.school_student_id,
+                batch.source_classroom.name,
+                item.source_admission_number,
+                item.first_term_total,
+                item.second_term_total,
+                item.third_term_total,
+                item.cumulative_total,
+                item.session_average,
+                item.get_original_outcome_display(),
+                item.get_final_outcome_display(),
+                item.destination_classroom.name if item.destination_classroom_id else "",
+                item.destination_admission_number,
+                item.override_reason,
+                item.decided_by.username if item.decided_by_id else "",
+                item.decided_at.isoformat() if item.decided_at else "",
+                batch.confirmed_by.username if batch.confirmed_by_id else "",
+                batch.confirmed_at.isoformat() if batch.confirmed_at else "",
+            ]])
+        return response
