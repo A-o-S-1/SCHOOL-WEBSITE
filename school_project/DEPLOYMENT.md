@@ -16,15 +16,13 @@ minimizes risk:
 4. **Days 10–12: Create IT staff accounts**, test dashboard access and print a small set of real results before wider use.
 5. **Days 12–14: Final full verification pass, then publish results and announce the site.** Keep the old system available in parallel for a few days as a fallback in case something unexpected comes up.
 
-## 1. Choose where it will run
+## 1. Current hosting arrangement
 
-Any of these work with zero code changes, since settings are already
-environment-driven (`config/settings/prod.py`):
-
-- A VPS you manage yourself (DigitalOcean, Linode, a Nigerian host) running Gunicorn behind Nginx
-- A PaaS (Railway, Render, PythonAnywhere) that handles the server for you
-
-If you're unsure, a PaaS is the least maintenance for a small school site.
+The live school website is hosted on Render. Supabase provides the production
+PostgreSQL database and the S3-compatible object storage used for uploaded
+media. The Django production settings are environment-driven
+(`config/settings/prod.py`). Keep production credentials in the Render
+Environment settings; never commit them or put them in this document.
 
 ## 2. Get a Postgres database
 
@@ -34,32 +32,26 @@ a live site with concurrent users). Most hosts above offer a Postgres
 add-on. You'll get a `DATABASE_URL` connection string from whichever
 host you choose — keep it, you need it in step 4.
 
-## 2b. Check whether your host's file storage is actually permanent
+## 2b. Persistent media storage
 
-**This matters a lot for you specifically**, since you'll have real
-uploaded content: student passport photos, staff photos and gallery photos.
-Django stores these as ordinary
-files on disk (`MEDIA_ROOT`), which works perfectly — **as long as that
-disk survives a redeploy.**
+The production settings support Supabase Storage through its S3-compatible
+API. When all six `AWS_*` storage variables are present in Render, Django uses
+`storages.backends.s3.S3Storage`; otherwise it falls back to local disk, which
+is ephemeral on the Render free plan.
 
-Some free/cheap PaaS tiers (Render's free web services, for example) use
-an *ephemeral* filesystem: every time you redeploy or the service
-restarts, anything written to disk is wiped, including `media/`. Your
-database records would survive, but every uploaded photo would 404.
+Verify that these variables are configured in the Render service:
 
-Before launch, confirm one of these is true for your host:
-- You're on a paid tier with a persistent disk/volume attached, with
-  `MEDIA_ROOT` pointed at that volume, **or**
-- You're using a traditional VPS (Option B below), where the disk is
-  simply always there, **or**
-- You've added object storage (e.g. an S3-compatible bucket via
-  `django-storages`) — a reasonable next step if you outgrow local
-  storage, but not something this project sets up by default (kept out
-  to avoid an unnecessary dependency until you actually need it).
+- `AWS_STORAGE_BUCKET_NAME`
+- `AWS_S3_ENDPOINT_URL`
+- `AWS_S3_REGION_NAME`
+- `AWS_ACCESS_KEY_ID`
+- `AWS_SECRET_ACCESS_KEY`
+- `AWS_S3_CUSTOM_DOMAIN`
 
-If in doubt, ask your host directly: "does my app's local disk persist
-across deploys and restarts?" Get a clear yes before you rely on it for
-real student data.
+Get their actual values from the Supabase Storage S3 configuration. Do not
+paste credentials into chat, source files or Git. Existing objects in Supabase
+Storage are separate from the application source ZIP and are not changed by a
+code deployment.
 
 ## 3. Buy/point the domain
 
@@ -78,7 +70,13 @@ platform's dashboard:
 | `DJANGO_SECRET_KEY` | A long random string — **generate a fresh one**, don't reuse the dev one. Run: `python -c "import secrets; print(secrets.token_urlsafe(50))"` |
 | `DJANGO_DEBUG` | `False` (or leave unset — False is the default) |
 | `DJANGO_ALLOWED_HOSTS` | `materdominischool.com.ng,www.materdominischool.com.ng` |
-| `DATABASE_URL` | The Postgres connection string from step 2 |
+| `DATABASE_URL` | The Supabase PostgreSQL connection string |
+| `AWS_STORAGE_BUCKET_NAME` | Supabase Storage bucket name |
+| `AWS_S3_ENDPOINT_URL` | Supabase project's S3-compatible Storage endpoint |
+| `AWS_S3_REGION_NAME` | Region shown in Supabase Storage S3 settings |
+| `AWS_ACCESS_KEY_ID` | Supabase Storage S3 access key |
+| `AWS_SECRET_ACCESS_KEY` | Supabase Storage S3 secret key |
+| `AWS_S3_CUSTOM_DOMAIN` | Public object URL base for the configured bucket |
 
 `.env.example` in the repo shows this same list — copy it as a starting
 point, never commit the real filled-in version.
@@ -111,11 +109,9 @@ student's latest `current_class` describes any previous session. Assign
 `results.register_students` only to approved registrar accounts/groups; IT
 Staff receives registration access through its existing dashboard permission.
 
-On Render, run `python manage.py migrate --noinput` from the service Shell
-before releasing the new code, or configure it as the service's pre-deploy
-command if that feature is available on your plan. The existing `build.sh`
-continues to install dependencies and run `collectstatic`; no database
-connection or storage settings need to change.
+Do not rely on a Render service Shell; it is not available on every plan.
+Use the Render dashboard's configured deployment/start command. If the service
+start command is `python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:$PORT`, Django applies pending migrations before Gunicorn starts. Review and approve the migration plan before deploying any production change. The existing `build.sh` installs dependencies and runs `collectstatic`.
 
 ### Migration rollback and recovery
 
@@ -258,5 +254,5 @@ that have no business on the live site. On production, only ever run
 
 - **Backups**: set up automatic daily Postgres backups through your host — this is more important than almost anything else on this list. Losing the database means losing every result, staff profile, and news post.
 - **Updating content**: authorized administrators manage site content and imports via `/admin/`; IT accounts use `/staff/dashboard/` for student result retrieval and printing.
-- **Deploying code changes**: pull the latest code, `pip install -r requirements/prod.txt` (in case dependencies changed), `python manage.py migrate` (in case models changed), `python manage.py collectstatic --noinput`, restart Gunicorn.
+- **Deploying code changes**: push the reviewed code, verify the Render build and start commands, take/confirm a Supabase backup, and deploy through Render. The configured start command should apply reviewed migrations before Gunicorn starts; `build.sh` runs `collectstatic`.
 - **Rotating the SECRET_KEY**: only if you suspect it's been exposed — rotating it invalidates all active sessions (everyone gets logged out) but not stored data.

@@ -57,7 +57,7 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # Optional persistent media storage (Supabase Storage S3-compatible API).
-# Configure all five AWS_* variables in Render to enable it. Without these,
+# Configure all six AWS_* variables in Render to enable it. Without these,
 # Django falls back to local disk, which is NOT persistent on Render free.
 _media_env = (
     "AWS_STORAGE_BUCKET_NAME", "AWS_S3_ENDPOINT_URL", "AWS_S3_REGION_NAME",

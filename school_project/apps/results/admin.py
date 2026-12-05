@@ -421,7 +421,7 @@ class TermResultAdmin(admin.ModelAdmin):
         "student__school_student_id", "student__enrollments__admission_number",
         "student__first_name", "student__last_name",
     )
-    list_editable = ("is_published", "is_blocked")
+    list_editable = ("is_blocked",)
     actions = ["publish_results", "unpublish_results", "recalculate_summary", "recalculate_positions"]
 
     @admin.display(description="Student")
@@ -440,8 +440,16 @@ class TermResultAdmin(admin.ModelAdmin):
     print_link.short_description = "Print"
 
     def publish_results(self, request, queryset):
-        updated = queryset.update(is_published=True)
-        self.message_user(request, f"Published {updated} result(s).", messages.SUCCESS)
+        incomplete_count = queryset.filter(is_incomplete=True).count()
+        updated = queryset.filter(is_incomplete=False).update(is_published=True)
+        message = f"Published {updated} complete result(s)."
+        if incomplete_count:
+            message += f" {incomplete_count} incomplete result(s) were not published."
+        self.message_user(
+            request,
+            message,
+            messages.WARNING if incomplete_count else messages.SUCCESS,
+        )
     publish_results.short_description = "Publish selected results"
 
     def unpublish_results(self, request, queryset):

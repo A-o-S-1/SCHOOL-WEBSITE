@@ -1191,7 +1191,7 @@ class Phase2SubjectAllocationTests(TestCase):
         from apps.results.models import EnrollmentSubjectOffering, Student, StudentEnrollment
 
         student = Student.objects.create(
-            school_student_id=f"SUBJECT-{classroom.name}",
+            school_student_id=f"SUBJECT-{classroom.name}-{Student.objects.count() + 1}",
             first_name="Subject",
             last_name=classroom.name,
         )
@@ -1240,18 +1240,39 @@ class Phase2SubjectAllocationTests(TestCase):
             "Chemistry": "science",
             "Physics": "science",
             "Agricultural Science": "science",
-            "Digital Technology": "science",
+            "Digital Technology": "shared",
             "Citizenship & Heritage Studies": "core",
             "C.R.S": "core",
             "Geography": "science",
             "Health Science": "science",
-            "Livestock Farming": "science",
+            "Livestock Farming": "shared",
             "Catholic Social Teaching": "core",
         }
         for name, track in expected_science.items():
             subject = Subject.objects.filter(name=name, level="senior").first()
             self.assertIsNotNone(subject)
-            self.assertIn(subject.track, {track, "core", "science", "arts"})
+            self.assertEqual(subject.track, track)
+
+        expected_humanities_tracks = {
+            "English Studies": "core",
+            "Mathematics": "core",
+            "Economics": "arts",
+            "Government": "arts",
+            "C.R.S": "core",
+            "Literature": "arts",
+            "Commerce": "arts",
+            "Financial Accounting": "arts",
+            "History": "arts",
+            "Livestock Farming": "shared",
+            "Digital Technology": "shared",
+            "Citizenship & Heritage Studies": "core",
+            "Catholic Social Teaching": "core",
+            "Marketing": "arts",
+        }
+        for name, track in expected_humanities_tracks.items():
+            subject = Subject.objects.filter(name=name, level="senior").first()
+            self.assertIsNotNone(subject)
+            self.assertEqual(subject.track, track)
 
         humanities_names = {
             "English Studies", "Mathematics", "Economics", "Government",
@@ -1264,6 +1285,29 @@ class Phase2SubjectAllocationTests(TestCase):
             set(Subject.objects.filter(level="senior").values_list("name", flat=True)),
             set(expected_science) | humanities_names,
         )
+
+    def test_junior_arm_outside_abc_is_rejected(self):
+        from django.core.exceptions import ValidationError
+        from apps.results import services
+        from apps.results.models import ClassRoom, Student, EnrollmentSubjectOffering
+        from apps.academics.models import Subject
+
+        classroom = ClassRoom.objects.create(name="JSS1D", level="jss1", arm="D")
+        student = Student.objects.create(
+            school_student_id="JSS1D-STUDENT",
+            first_name="Invalid",
+            last_name="Arm",
+        )
+        enrollment, _ = services.create_student_enrollment(student, self.session, classroom)
+        with self.assertRaises(ValidationError):
+            services.allocate_enrollment_subjects(enrollment)
+        junior_subject = Subject.objects.filter(level="junior").first()
+        with self.assertRaises(ValidationError):
+            EnrollmentSubjectOffering.objects.create(
+                enrollment=enrollment,
+                subject=junior_subject,
+                status="offered",
+            )
 
     def test_senior_arm_c_is_not_allocated(self):
         from django.core.exceptions import ValidationError
@@ -1419,7 +1463,87 @@ class Phase2SubjectAllocationTests(TestCase):
         services.recalculate_term_result_totals(enrollment.student, term)
         term_result = TermResult.objects.get(student=enrollment.student, term=term)
         self.assertTrue(term_result.is_incomplete)
+        self.assertIsNone(term_result.overall_total)
         self.assertIsNone(term_result.average)
+
+    def test_incomplete_term_result_cannot_be_published(self):
+        from django.core.exceptions import ValidationError
+        from django.db import IntegrityError, connection, transaction
+        from apps.results.models import Term, TermResult
+
+        enrollment, _ = self._allocate(self.jss1a)
+        term = Term.objects.create(session=self.session, name="first")
+        term_result = TermResult.objects.create(
+            student=enrollment.student,
+            term=term,
+            is_incomplete=True,
+            is_published=False,
+        )
+        term_result.is_published = True
+        with self.assertRaises(ValidationError):
+            term_result.save()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE results_termresult SET is_published=1 WHERE id=%s",
+                        [term_result.pk],
+                    )
+
+    def test_incomplete_results_and_their_subject_entries_are_not_ranked(self):
+        from apps.results import services
+        from apps.results.models import ResultEntry, Term, TermResult
+
+        complete_enrollment, complete_offerings = self._allocate(self.jss1a)
+        incomplete_enrollment, incomplete_offerings = self._allocate(self.jss1a)
+        term = Term.objects.create(session=self.session, name="first")
+
+        for offering in complete_offerings:
+            ResultEntry.objects.create(
+                student=complete_enrollment.student,
+                term=term,
+                subject=offering.subject,
+                ca_score=20,
+                exam_score=50,
+            )
+        for offering in incomplete_offerings[:-1]:
+            ResultEntry.objects.create(
+                student=incomplete_enrollment.student,
+                term=term,
+                subject=offering.subject,
+                ca_score=30,
+                exam_score=60,
+            )
+
+        services.recalculate_term_result_totals(complete_enrollment.student, term)
+        services.recalculate_term_result_totals(incomplete_enrollment.student, term)
+        services.recalculate_positions_for_term(term)
+
+        complete_result = TermResult.objects.get(student=complete_enrollment.student, term=term)
+        incomplete_result = TermResult.objects.get(student=incomplete_enrollment.student, term=term)
+        self.assertFalse(complete_result.is_incomplete)
+        self.assertEqual(complete_result.position_in_class, "1st out of 1")
+        self.assertTrue(incomplete_result.is_incomplete)
+        self.assertEqual(incomplete_result.position_in_class, "")
+        self.assertTrue(
+            all(
+                not entry.position_in_subject
+                for entry in ResultEntry.objects.filter(
+                    student=incomplete_enrollment.student,
+                    term=term,
+                )
+            )
+        )
+        self.assertTrue(
+            all(
+                entry.position_in_subject == "1st"
+                for entry in ResultEntry.objects.filter(
+                    student=complete_enrollment.student,
+                    term=term,
+                )
+            )
+        )
 
     def test_legacy_enrollment_without_offerings_remains_scoreable(self):
         from apps.results.models import ResultEntry, Student, StudentEnrollment, Term
@@ -1484,6 +1608,95 @@ class Phase2SubjectAllocationTests(TestCase):
                 status="offered",
             )
 
+    def test_published_enrollment_freezes_subject_offerings(self):
+        from django.core.exceptions import ValidationError
+        from django.db import IntegrityError, connection, transaction
+        from apps.results.models import EnrollmentSubjectOffering, Term, TermResult
+
+        enrollment, offerings = self._allocate(self.jss1a)
+        term = Term.objects.create(session=self.session, name="first")
+        TermResult.objects.create(
+            student=enrollment.student,
+            term=term,
+            is_published=True,
+        )
+        offering = offerings[0]
+        offering.status = "not_offered"
+        with self.assertRaises(ValidationError):
+            offering.save()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                EnrollmentSubjectOffering.objects.filter(pk=offering.pk).update(
+                    status="not_offered"
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM results_enrollmentsubjectoffering WHERE id=%s",
+                        [offering.pk],
+                    )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO results_enrollmentsubjectoffering "
+                        "(enrollment_id, subject_id, status, updated_at) "
+                        "VALUES (%s, %s, %s, CURRENT_TIMESTAMP)",
+                        [enrollment.pk, offering.subject_id, "offered"],
+                    )
+
+    def test_published_result_entry_cannot_be_reassigned_from_original_context(self):
+        from django.core.exceptions import ValidationError
+        from django.db import IntegrityError, connection, transaction
+        from apps.results.models import ResultEntry, Term, TermResult
+
+        original_enrollment, original_offerings = self._allocate(self.jss1a)
+        destination_enrollment, _ = self._allocate(self.jss1a)
+        published_term = Term.objects.create(session=self.session, name="first")
+        unpublished_term = Term.objects.create(session=self.session, name="second")
+        entry = ResultEntry.objects.create(
+            student=original_enrollment.student,
+            term=published_term,
+            subject=original_offerings[0].subject,
+            ca_score=10,
+            exam_score=20,
+        )
+        TermResult.objects.create(
+            student=original_enrollment.student,
+            term=published_term,
+            is_published=True,
+        )
+
+        entry.student = destination_enrollment.student
+        with self.assertRaises(ValidationError):
+            entry.save()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ResultEntry.objects.filter(pk=entry.pk).update(
+                    student_id=destination_enrollment.student_id
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ResultEntry.objects.filter(pk=entry.pk).update(term=unpublished_term)
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE results_resultentry SET student_id=%s WHERE id=%s",
+                        [destination_enrollment.student_id, entry.pk],
+                    )
+
+        persisted = ResultEntry.objects.get(pk=entry.pk)
+        self.assertEqual(persisted.student_id, original_enrollment.student_id)
+        self.assertEqual(persisted.term_id, published_term.pk)
+
     def test_direct_sql_rejects_cross_arm_offering_and_published_score_entry(self):
         from django.db import connection, IntegrityError, transaction
         from apps.academics.models import Department, Subject
@@ -1507,7 +1720,85 @@ class Phase2SubjectAllocationTests(TestCase):
                         [enrollment.pk, humanities_subject.pk, "offered"],
                     )
 
+        biology_offering = next(
+            item for item in science_offerings if item.subject.name == "Biology"
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE results_enrollmentsubjectoffering SET subject_id=%s WHERE id=%s",
+                        [humanities_subject.pk, biology_offering.pk],
+                    )
+
+        not_offered = next(
+            item for item in science_offerings if item.subject.name == "Chemistry"
+        )
         term = Term.objects.create(session=self.session, name="first")
+        second_term = Term.objects.create(session=self.session, name="second")
+        existing_chemistry_entry = ResultEntry.objects.create(
+            student=enrollment.student,
+            term=term,
+            subject=not_offered.subject,
+            ca_score=10,
+            exam_score=20,
+        )
+        not_offered.status = "not_offered"
+        not_offered.save(update_fields=["status", "updated_at"])
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE results_resultentry SET exam_score=%s WHERE id=%s",
+                        [21, existing_chemistry_entry.pk],
+                    )
+
+        wrong_track_shared = Subject.objects.create(
+            name="Digital Technology",
+            level="senior",
+            department=department,
+            track="science",
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO results_enrollmentsubjectoffering "
+                        "(enrollment_id, subject_id, status, updated_at) "
+                        "VALUES (%s, %s, %s, CURRENT_TIMESTAMP)",
+                        [enrollment.pk, wrong_track_shared.pk, "offered"],
+                    )
+
+        jss1d = ClassRoom.objects.create(name="JSS1D", level="jss1", arm="D")
+        invalid_arm_student = Student.objects.create(
+            school_student_id="DIRECT-JSS1D",
+            first_name="Direct",
+            last_name="Invalid Arm",
+        )
+        from apps.results.services import create_student_enrollment
+        invalid_arm_enrollment, _ = create_student_enrollment(
+            invalid_arm_student, self.session, jss1d
+        )
+        junior_subject = Subject.objects.filter(level="junior").first()
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO results_enrollmentsubjectoffering "
+                        "(enrollment_id, subject_id, status, updated_at) "
+                        "VALUES (%s, %s, %s, CURRENT_TIMESTAMP)",
+                        [invalid_arm_enrollment.pk, junior_subject.pk, "offered"],
+                    )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO results_resultentry "
+                        "(student_id, term_id, subject_id, ca_score, exam_score) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        [enrollment.student_id, second_term.pk, not_offered.subject_id, 0, 0],
+                    )
         ResultEntry.objects.create(
             student=enrollment.student,
             term=term,
@@ -1708,6 +1999,89 @@ class Phase2CSVRegistrationTests(TestCase):
         )
         self.assertContains(confirm, "preview has expired")
 
+    def test_confirm_rejects_existing_student_details_changed_after_preview(self):
+        from apps.results.models import Student, StudentEnrollment
+
+        self.client.force_login(self.registrar)
+        student = Student.objects.create(
+            school_student_id="CSV-EXISTING",
+            first_name="Ada",
+            middle_name="Ngozi",
+            last_name="Okafor",
+            gender="F",
+            date_of_birth=datetime.date(2010, 4, 5),
+            guardian_name="Original Guardian",
+            guardian_phone="0800000000",
+        )
+        response = self._upload(
+            "school_student_id,surname,first_name,middle_name,gender,date_of_birth,guardian_name,guardian_phone\n"
+            "CSV-EXISTING,Okafor,Ada,Ngozi,F,2010-04-05,Original Guardian,0800000000\n"
+        )
+        token = response.context["confirmation_token"]
+        student.guardian_phone = "0800000001"
+        student.save(update_fields=["guardian_phone"])
+
+        confirm = self.client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": token},
+        )
+        self.assertContains(confirm, "existing student details changed after preview")
+        self.assertFalse(
+            StudentEnrollment.objects.filter(
+                student=student,
+                academic_session=self.session,
+            ).exists()
+        )
+
+    def test_confirm_rejects_enrollment_or_admission_sequence_changed_after_preview(self):
+        from apps.results import services
+        from apps.results.models import Student, StudentEnrollment
+
+        self.client.force_login(self.registrar)
+        student = Student.objects.create(
+            school_student_id="CSV-SEQUENCE",
+            first_name="Sequence",
+            last_name="Student",
+        )
+        response = self._upload(
+            "school_student_id,surname,first_name\n"
+            "CSV-SEQUENCE,Student,Sequence\n"
+        )
+        token = response.context["confirmation_token"]
+        services.create_student_enrollment(student, self.session, self.jss1a)
+
+        confirm = self.client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": token},
+        )
+        self.assertContains(confirm, "admission-number sequence changed after preview")
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                student=student,
+                academic_session=self.session,
+            ).count(),
+            1,
+        )
+
+    def test_confirm_rejects_class_context_changed_after_preview(self):
+        from apps.results.models import Student
+
+        self.client.force_login(self.registrar)
+        response = self._upload(
+            "school_student_id,surname,first_name\n"
+            "CSV-CLASS-CHANGE,Class,Change\n"
+        )
+        token = response.context["confirmation_token"]
+        self.jss1a.arm = "B"
+        self.jss1a.save(update_fields=["arm"])
+
+        confirm = self.client.post(
+            reverse("results:bulk_register_confirm"),
+            {"confirmation_token": token},
+        )
+        self.assertContains(confirm, "selected academic session or class changed after preview")
+        self.assertFalse(Student.objects.filter(school_student_id="CSV-CLASS-CHANGE").exists())
+
     def test_confirm_requires_explicit_token_and_is_one_transaction(self):
         self.client.force_login(self.registrar)
         response = self._upload(
@@ -1851,11 +2225,18 @@ class StaffPrintViewTests(TestCase):
             last_name="Student",
             current_class=cls.classroom,
         )
+        cls.incomplete_student = Student.objects.create(
+            admission_number="OLD-INCOMPLETE",
+            first_name="Incomplete",
+            last_name="Student",
+            current_class=cls.classroom,
+        )
         from apps.results.models import SessionResult, StudentEnrollment
         for student, admission_number in [
             (cls.student, "MDSJ1A001"),
             (cls.draft_student, "MDSJ1A002"),
             (cls.blocked_student, "MDSJ1A003"),
+            (cls.incomplete_student, "MDSJ1A004"),
         ]:
             StudentEnrollment.objects.create(
                 student=student,
@@ -1883,6 +2264,21 @@ class StaffPrintViewTests(TestCase):
         )
         TermResult.objects.create(
             student=cls.blocked_student, term=cls.term, is_published=True, is_blocked=True
+        )
+        ResultEntry.objects.create(
+            student=cls.incomplete_student,
+            term=cls.term,
+            subject=subject,
+            ca_score=20,
+            exam_score=50,
+        )
+        TermResult.objects.create(
+            student=cls.incomplete_student,
+            term=cls.term,
+            overall_total=70,
+            average=None,
+            is_published=False,
+            is_incomplete=True,
         )
         SessionResult.objects.create(
             student=cls.student, session=session, cumulative_total=210, is_published=True
@@ -1927,6 +2323,28 @@ class StaffPrintViewTests(TestCase):
                 "results:staff_result_print", args=[student.id, self.term.id]
             ))
             self.assertEqual(response.status_code, 404)
+
+    def test_incomplete_published_results_are_excluded_from_all_term_prints(self):
+        self.client.force_login(self.staff_user)
+        individual = self.client.get(reverse(
+            "results:staff_result_print",
+            args=[self.incomplete_student.id, self.term.id],
+        ))
+        self.assertEqual(individual.status_code, 404)
+
+        query = (
+            f"session={self.term.session_id}&term={self.term.id}"
+            f"&classroom={self.classroom.id}"
+        )
+        class_print = self.client.get(
+            f"{reverse('results:staff_class_results_print')}?{query}"
+        )
+        term_master = self.client.get(
+            f"{reverse('results:master_sheet')}?result_type=term&{query}"
+        )
+        for response in (class_print, term_master):
+            self.assertEqual(response.status_code, 200)
+            self.assertNotContains(response, "Incomplete Student")
 
     def test_class_bulk_print_requires_staff_login(self):
         response = self.client.get(reverse("results:staff_class_results_print"), follow=True)

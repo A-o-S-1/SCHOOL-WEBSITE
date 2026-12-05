@@ -12,6 +12,11 @@
 </section>
 <section class="section no-print">
     <div class="container container--narrow">
+        {% if errors %}
+        <div class="alert alert--error" role="alert">
+            <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
         {% if offerings %}
         <form method="post" class="site-form">
             {% csrf_token %}

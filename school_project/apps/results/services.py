@@ -183,8 +183,12 @@ def phase2_subject_names_for_classroom(classroom):
     """Return the exact Phase 2 catalogue names for a supported class/arm."""
     level = classroom.level.lower()
     arm = classroom.arm.strip().upper()
-    if level.startswith("jss"):
+    if level.startswith("jss") and arm in {"A", "B", "C"}:
         return JUNIOR_PHASE2_SUBJECTS
+    if level.startswith("jss"):
+        raise ValidationError(
+            "Junior Secondary subject allocation is limited to arms A, B and C."
+        )
     if level.startswith("ss") and arm == "A":
         return SCIENCE_PHASE2_SUBJECTS
     if level.startswith("ss") and arm == "B":
@@ -460,7 +464,7 @@ def recalculate_term_result_totals(student, term):
         if offered_count:
             is_incomplete = count < offered_count
 
-    term_result.overall_total = total
+    term_result.overall_total = None if is_incomplete else total
     term_result.average = None if is_incomplete else (
         round(total / count, 1) if count else None
     )
@@ -470,12 +474,11 @@ def recalculate_term_result_totals(student, term):
 
 
 def recalculate_positions_for_term(term):
-    """Recalculate rankings using bulk_update rather than one UPDATE per row."""
+    """Rank only complete term results, within each session classroom."""
     entries_updated = 0
     term_results_updated = 0
 
-    classrooms = ClassRoom.objects.all()
-    for classroom in classrooms:
+    for classroom in ClassRoom.objects.all():
         student_ids = list(
             StudentEnrollment.objects.filter(
                 academic_session=term.session,
@@ -486,52 +489,101 @@ def recalculate_positions_for_term(term):
         if not student_ids:
             continue
 
-        enrollment_by_student = {}
-        for student_id in student_ids:
-            enrollment = StudentEnrollment.objects.filter(
-                student_id=student_id,
-                academic_session=term.session,
-                classroom=classroom,
-            ).first()
-            enrollment_by_student[student_id] = enrollment
+        term_results = list(
+            TermResult.objects.filter(term=term, student_id__in=student_ids)
+        )
+        published_student_ids = {
+            result.student_id for result in term_results if result.is_published
+        }
+        rankable_results = [
+            result for result in term_results
+            if not result.is_incomplete
+            and not result.is_published
+            and result.average is not None
+        ]
+        rankable_student_ids = {result.student_id for result in rankable_results}
+        unrankable_student_ids = (
+            set(student_ids) - rankable_student_ids - published_student_ids
+        )
+        unrankable_results = [
+            result for result in term_results
+            if result.student_id in unrankable_student_ids
+        ]
+
+        # Incomplete or scoreless students receive no subject rank or class
+        # rank. Published records are left untouched; ranking must be completed
+        # before release.
+        for result in unrankable_results:
+            result.position_in_class = ""
+        if unrankable_results:
+            TermResult.objects.bulk_update(
+                unrankable_results, ["position_in_class"], batch_size=500
+            )
+            unrankable_entries = list(
+                ResultEntry.objects.filter(
+                    student_id__in=unrankable_student_ids - published_student_ids,
+                    term=term,
+                )
+            )
+            for entry in unrankable_entries:
+                entry.position_in_subject = ""
+            if unrankable_entries:
+                ResultEntry.objects.bulk_update(
+                    unrankable_entries, ["position_in_subject"], batch_size=500
+                )
 
         entries = []
         for student_id in student_ids:
+            if student_id not in rankable_student_ids:
+                continue
             student = Student.objects.filter(pk=student_id).first()
             if student:
                 entries.extend(
                     eligible_result_entries(student, term).select_related("subject")
                 )
+
         by_subject = {}
         for entry in entries:
             by_subject.setdefault(entry.subject_id, []).append(entry)
 
         for subject_entries in by_subject.values():
-            subject_entries.sort(key=lambda e: e.total_score, reverse=True)
-            average = round(sum(e.total_score for e in subject_entries) / len(subject_entries), 1)
+            subject_entries.sort(key=lambda entry: entry.total_score, reverse=True)
+            average = round(
+                sum(entry.total_score for entry in subject_entries) / len(subject_entries),
+                1,
+            )
             rank, previous_score = 0, None
-            for i, entry in enumerate(subject_entries):
+            for index, entry in enumerate(subject_entries):
                 if entry.total_score != previous_score:
-                    rank = i + 1
+                    rank = index + 1
                     previous_score = entry.total_score
                 entry.position_in_subject = ordinal(rank)
                 entry.subject_class_average = average
             ResultEntry.objects.bulk_update(
-                subject_entries, ["position_in_subject", "subject_class_average"], batch_size=500
+                subject_entries,
+                ["position_in_subject", "subject_class_average"],
+                batch_size=500,
             )
             entries_updated += len(subject_entries)
 
-        term_results = list(TermResult.objects.filter(term=term, student_id__in=student_ids))
-        term_results.sort(key=lambda tr: (tr.average if tr.average is not None else -1), reverse=True)
-        total_in_class = len(term_results)
+        complete_results = rankable_results
+        complete_results.sort(
+            key=lambda result: (
+                result.average if result.average is not None else -1
+            ),
+            reverse=True,
+        )
+        total_complete = len(complete_results)
         rank, previous_average = 0, None
-        for i, term_result in enumerate(term_results):
+        for index, term_result in enumerate(complete_results):
             if term_result.average != previous_average:
-                rank = i + 1
+                rank = index + 1
                 previous_average = term_result.average
-            term_result.position_in_class = f"{ordinal(rank)} out of {total_in_class}"
-        if term_results:
-            TermResult.objects.bulk_update(term_results, ["position_in_class"], batch_size=500)
-            term_results_updated += len(term_results)
+            term_result.position_in_class = f"{ordinal(rank)} out of {total_complete}"
+        if complete_results:
+            TermResult.objects.bulk_update(
+                complete_results, ["position_in_class"], batch_size=500
+            )
+            term_results_updated += len(complete_results)
 
     return entries_updated, term_results_updated

@@ -432,15 +432,31 @@ class EnrollmentSubjectOffering(models.Model):
 
     def clean(self):
         super().clean()
+        if not self.enrollment_id or not self.subject_id:
+            return
+
+        if TermResult.objects.filter(
+            student_id=self.enrollment.student_id,
+            term__session_id=self.enrollment.academic_session_id,
+            is_published=True,
+        ).exists():
+            raise ValidationError(
+                "Subject offerings are frozen after a term result for this enrollment is published."
+            )
+
+        from apps.academics.models import SENIOR_SUBJECT_TRACKS_BY_ARM
+
         classroom = self.enrollment.classroom
         level = "junior" if classroom.level.lower().startswith("jss") else "senior"
         if self.subject.level != level:
             raise ValidationError(
                 "A subject must match the student's Junior or Senior class level."
             )
-        arm = classroom.arm.strip().upper()
+
         subject_name = self.subject.name
         if level == "junior":
+            if classroom.arm.strip().upper() not in {"A", "B", "C"}:
+                raise ValidationError("Junior Secondary subject allocation is limited to arms A, B and C.")
             allowed = {
                 "Agricultural Science", "Basic Technology", "Business Studies",
                 "C.C.A", "C.R.S", "Catholic Social Teaching",
@@ -451,27 +467,20 @@ class EnrollmentSubjectOffering(models.Model):
             }
             if subject_name not in allowed:
                 raise ValidationError("This subject is not in the approved JSS catalogue.")
-        elif arm == "A":
-            allowed = {
-                "English Studies", "Mathematics", "Biology", "Chemistry",
-                "Physics", "Agricultural Science", "Digital Technology",
-                "Citizenship & Heritage Studies", "C.R.S", "Geography",
-                "Health Science", "Livestock Farming", "Catholic Social Teaching",
-            }
-            if subject_name not in allowed:
-                raise ValidationError("This subject is not in the approved SS Science catalogue.")
-        elif arm == "B":
-            allowed = {
-                "English Studies", "Mathematics", "Economics", "Government",
-                "C.R.S", "Literature", "Commerce", "Financial Accounting",
-                "History", "Livestock Farming", "Digital Technology",
-                "Citizenship & Heritage Studies", "Catholic Social Teaching",
-                "Marketing",
-            }
-            if subject_name not in allowed:
-                raise ValidationError("This subject is not in the approved SS Humanities catalogue.")
-        else:
-            raise ValidationError("Senior Secondary arm C has no approved subject catalogue.")
+            if self.subject.track:
+                raise ValidationError("Junior Secondary subjects must not have a senior track.")
+            return
+
+        arm = classroom.arm.strip().upper()
+        expected_track = SENIOR_SUBJECT_TRACKS_BY_ARM.get(arm, {}).get(subject_name)
+        if expected_track is None:
+            if arm == "C":
+                raise ValidationError("Senior Secondary arm C has no approved subject catalogue.")
+            raise ValidationError("This subject is not in the approved catalogue for this senior arm.")
+        if self.subject.track != expected_track:
+            raise ValidationError(
+                f"{subject_name} must use the '{expected_track}' track for Senior Secondary arm {arm}."
+            )
 
     def save(self, *args, **kwargs):
         self.full_clean()
@@ -595,6 +604,20 @@ class ResultEntry(models.Model):
             raise ValidationError({"ca_score": "CA score cannot exceed 30."})
         if self.exam_score is not None and self.exam_score > 70:
             raise ValidationError({"exam_score": "Exam score cannot exceed 70."})
+
+        if self.pk and not self._state.adding:
+            original = type(self)._base_manager.using(self._state.db or "default").filter(
+                pk=self.pk
+            ).values("student_id", "term_id").first()
+            if original and TermResult.objects.filter(
+                student_id=original["student_id"],
+                term_id=original["term_id"],
+                is_published=True,
+            ).exists():
+                raise ValidationError(
+                    "Published term result entries are immutable. Reopen the result through an authorized workflow first."
+                )
+
         if self.student_id and self.term_id:
             published = TermResult.objects.filter(
                 student_id=self.student_id,
@@ -665,7 +688,7 @@ class TermResult(models.Model):
 
     overall_total = models.DecimalField(max_digits=7, decimal_places=1, blank=True, null=True)
     average = models.DecimalField(max_digits=5, decimal_places=1, blank=True, null=True)
-    position_in_class = models.CharField(max_length=10, blank=True, help_text="e.g. 1st out of 40")
+    position_in_class = models.CharField(max_length=30, blank=True, help_text="e.g. 1st out of 40")
     overall_performance = models.CharField(max_length=50, blank=True, help_text="e.g. Excellent, Good")
     promotion_status = models.CharField(max_length=100, blank=True, default="As in cumulative result")
 
@@ -690,6 +713,17 @@ class TermResult(models.Model):
     class Meta:
         unique_together = ["student", "term"]
         ordering = ["-term__session__start_date", "position_in_class"]
+
+    def clean(self):
+        super().clean()
+        if self.is_published and self.is_incomplete:
+            raise ValidationError(
+                "An incomplete term result cannot be published or finalised."
+            )
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.student} — {self.term}"
@@ -830,7 +864,7 @@ class SessionResult(models.Model):
     third_term_total = models.DecimalField(max_digits=7, decimal_places=1, blank=True, null=True)
     cumulative_total = models.DecimalField(max_digits=8, decimal_places=1, blank=True, null=True)
     session_average = models.DecimalField(max_digits=5, decimal_places=1, blank=True, null=True)
-    overall_position = models.CharField(max_length=10, blank=True, help_text="e.g. 2nd out of 41")
+    overall_position = models.CharField(max_length=30, blank=True, help_text="e.g. 2nd out of 41")
     promotion_status = models.CharField(max_length=20, choices=PROMOTION_CHOICES, blank=True)
 
     is_published = models.BooleanField(default=False)

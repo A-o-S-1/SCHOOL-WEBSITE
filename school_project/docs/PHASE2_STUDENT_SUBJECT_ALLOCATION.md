@@ -34,6 +34,13 @@ Catholic Social Teaching and Marketing.
 Senior arm C has no automatic subject allocation. Its catalogue is intentionally
 inactive until school-approved Business subjects are supplied.
 
+The senior subject catalogue uses explicit track identities: five common Core
+subjects, six Science-only subjects, seven Humanities-only subjects, and two
+subjects shared by both arms (`Digital Technology` and `Livestock Farming`).
+The legacy `arts` track value represents the Humanities B allocation; it does
+not activate the unconfigured Business C arm. The shared subjects are stored
+once in the catalogue with the `shared` track and are offered to both A and B.
+
 Each `StudentEnrollment` stores separate `EnrollmentSubjectOffering` rows.
 Status is `offered` or `not_offered`. It is not represented by a numeric score.
 Zero remains a valid score only for a subject that is Offered.
@@ -49,7 +56,11 @@ MDS-STABLE-001,Okafor,Ada,,F,,Guardian,0800000000
 
 `school_student_id`, `surname`, and `first_name` are required. Existing
 students must match a stable Student ID and are never overwritten. The selected
-session and classroom apply to every row.
+session and classroom apply to every row. For an existing student, preview
+captures a canonical snapshot of the student identity, name, gender, date of
+birth, guardian details and active state. Confirmation rejects the batch if
+that record changes after preview, if the Student ID is reassigned, or if a
+new record with that ID appears before confirmation.
 
 The upload is previewed and must be explicitly confirmed. The confirmation
 creates all rows in one database transaction. Invalid rows, duplicate rows,
@@ -58,3 +69,15 @@ admission allocation conflicts prevent the batch from being committed.
 
 The CSV route cannot create scores, term results, annual results or
 BROADSHEET records.
+
+## Result completeness and publication
+
+Only Offered subjects contribute to a student's term totals and average. A
+score of zero is valid for an Offered subject. If any Offered subject has no
+score entry, the term result is marked incomplete, has no aggregate, average
+or class position, and is excluded from subject ranking and all term-result
+print outputs. An incomplete term result cannot be published. Ranking is performed
+before publication; published result entries are immutable, including their
+original student/term context. Subject offerings are frozen once any term
+result for that student/session is published. Database triggers enforce these
+invariants for bulk ORM and direct SQL writes as well as ordinary model saves.
