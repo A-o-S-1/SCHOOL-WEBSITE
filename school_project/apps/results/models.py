@@ -718,7 +718,7 @@ class TermResult(models.Model):
 
     approved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
+        on_delete=models.PROTECT,
         blank=True,
         null=True,
         related_name="approved_term_results",
