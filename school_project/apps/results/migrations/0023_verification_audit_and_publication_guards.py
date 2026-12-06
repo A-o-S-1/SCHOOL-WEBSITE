@@ -14,6 +14,7 @@ def install_guards(apps, schema_editor):
             """CREATE TRIGGER IF NOT EXISTS results_termresult_verified_publish_update
             BEFORE UPDATE OF is_published ON results_termresult
             WHEN NEW.is_published = 1 AND OLD.is_published = 0 AND (
+                NEW.approved_by_id IS NULL OR NEW.approved_at IS NULL OR
                 NEW.is_incomplete = 1 OR
                 EXISTS (
                     SELECT 1 FROM results_enrollmentsubjectoffering o
@@ -71,6 +72,10 @@ def install_guards(apps, schema_editor):
                 has_offerings boolean;
             BEGIN
                 IF NEW.is_published AND NOT OLD.is_published THEN
+                    IF NEW.approved_by_id IS NULL OR NEW.approved_at IS NULL THEN
+                        RAISE EXCEPTION 'Publication requires administrator approval metadata'
+                        USING ERRCODE = '23514';
+                    END IF;
                     IF NEW.is_incomplete THEN
                         RAISE EXCEPTION 'Cannot publish an incomplete result'
                         USING ERRCODE = '23514';
