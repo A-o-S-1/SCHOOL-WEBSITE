@@ -6,6 +6,7 @@ from django.db.models import F, Prefetch
 from django.http import HttpResponse
 from django.urls import reverse
 from django.utils.html import format_html
+from django.utils import timezone
 
 from . import services
 from .models import (
@@ -463,22 +464,49 @@ class TermResultAdmin(admin.ModelAdmin):
 
     @transaction.atomic
     def publish_results(self, request, queryset):
-        # Match score entry's lock order: TermResult rows first, sorted by PK.
-        locked = list(queryset.select_for_update().order_by("pk"))
-        incomplete_count = sum(1 for row in locked if row.is_incomplete)
-        publish_ids = [row.pk for row in locked if not row.is_incomplete]
-        updated = TermResult.objects.filter(pk__in=publish_ids, is_incomplete=False).update(is_published=True)
-        message = f"Published {updated} complete result(s)."
+        # Keep the same summary-row lock order as online score entry.
+        locked = list(queryset.select_for_update().select_related("student", "term").order_by("pk"))
+        published = 0
+        incomplete_count = 0
+        unverified_count = 0
+        for row in locked:
+            if row.is_published:
+                continue
+            if row.is_incomplete:
+                incomplete_count += 1
+                continue
+            ready, missing_subjects = services.result_verification_readiness(row.student, row.term)
+            if not ready:
+                unverified_count += 1
+                continue
+            row.is_published = True
+            row.approved_by = request.user
+            row.approved_at = timezone.now()
+            row.save(update_fields=["is_published", "approved_by", "approved_at", "generated_at"])
+            published += 1
+        message = f"Approved and published {published} result(s)."
         if incomplete_count:
-            message += f" {incomplete_count} incomplete result(s) were not published."
-        self.message_user(request, message, messages.WARNING if incomplete_count else messages.SUCCESS)
-    publish_results.short_description = "Publish selected results"
+            message += f" {incomplete_count} incomplete result(s) were blocked."
+        if unverified_count:
+            message += f" {unverified_count} result(s) were blocked because one or more offered subjects are not verified."
+        self.message_user(
+            request, message,
+            messages.WARNING if incomplete_count or unverified_count else messages.SUCCESS,
+        )
+    publish_results.short_description = "Approve and publish selected verified results"
 
     @transaction.atomic
     def unpublish_results(self, request, queryset):
         locked = list(queryset.select_for_update().order_by("pk"))
-        updated = TermResult.objects.filter(pk__in=[row.pk for row in locked]).update(is_published=False)
-        self.message_user(request, f"Unpublished {updated} result(s).", messages.SUCCESS)
+        updated = 0
+        for row in locked:
+            if row.is_published:
+                row.is_published = False
+                row.approved_by = None
+                row.approved_at = None
+                row.save(update_fields=["is_published", "approved_by", "approved_at", "generated_at"])
+                updated += 1
+        self.message_user(request, f"Unpublished {updated} result(s) and cleared their approval metadata.", messages.SUCCESS)
     unpublish_results.short_description = "Unpublish selected results"
 
     def recalculate_summary(self, request, queryset):
