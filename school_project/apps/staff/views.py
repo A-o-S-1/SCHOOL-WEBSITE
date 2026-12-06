@@ -130,14 +130,12 @@ def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=Fals
         profile = _teacher_profile(request)
         queryset = TeachingAssignment.objects.filter(
             pk=assignment_id, teacher=profile, is_active=True,
-            ,
         ).select_related("academic_session", "classroom", "subject", "teacher")
     else:
         if not _admin_score_entry_allowed(request.user):
             raise PermissionDenied
         queryset = AdminScoreAssignment.objects.filter(
             pk=assignment_id, user=request.user, is_active=True,
-            ,
         ).select_related("academic_session", "classroom", "subject", "user")
     if lock:
         queryset = queryset.select_for_update()
