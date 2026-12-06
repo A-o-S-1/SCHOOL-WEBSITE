@@ -8,8 +8,8 @@
   <h1>Sign in to verify subject scores</h1>
   <p>Choose the sign-in portal for your staff role.</p>
   <div style="display:flex;gap:1rem;flex-wrap:wrap;margin-top:1.5rem;">
-    <a class="btn btn--primary" href="{% url 'staff:teacher_login' %}?next={{ next_url|urlencode }}">Teacher sign in</a>
-    <a class="btn btn--outline-dark" href="{% url 'results:staff_login' %}?next={{ next_url|urlencode }}">IT staff sign in</a>
+    <a class="btn btn--primary" href="{% url 'staff:teacher_login' %}">Teacher sign in</a>
+    <a class="btn btn--outline-dark" href="{% url 'results:staff_login' %}">IT staff sign in</a>
   </div>
 </section>
 {% endblock %}
