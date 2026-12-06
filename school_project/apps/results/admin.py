@@ -435,7 +435,7 @@ class ResultEntryAdmin(admin.ModelAdmin):
 
 @admin.register(TermResult)
 class TermResultAdmin(admin.ModelAdmin):
-    readonly_fields = ("approved_by", "approved_at")
+    readonly_fields = ("is_published", "approved_by", "approved_at")
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "term", "average",
