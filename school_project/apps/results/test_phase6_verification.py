@@ -46,7 +46,7 @@ class Phase6VerificationTests(TestCase):
         cls.teacher_user = User.objects.create_user(
             username="phase6-teacher", password="Strong-pass-123"
         )
-        cls.teacher_user.groups.add(Group.objects.get(name="Teachers"))
+        cls.teacher_user.groups.add(Group.objects.get_or_create(name="Teachers")[0])
         cls.teacher = StaffMember.objects.create(
             full_name="Phase Six Teacher",
             role_title="Mathematics Teacher",
