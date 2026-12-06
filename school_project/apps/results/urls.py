@@ -8,6 +8,8 @@ urlpatterns = [
     path("staff/login/", views.StaffLoginView.as_view(), name="staff_login"),
     path("staff/logout/", views.StaffLogoutView.as_view(), name="staff_logout"),
     path("staff/dashboard/", views.StaffDashboardView.as_view(), name="staff_dashboard"),
+    path("staff/verification/", __import__("apps.results.verification", fromlist=["verification_dashboard"]).verification_dashboard, name="verification_dashboard"),
+    path("staff/verification/<int:entry_id>/verify/", __import__("apps.results.verification", fromlist=["verify_result_entry"]).verify_result_entry, name="verify_result_entry"),
     path("staff/register-student/", views.StaffStudentRegistrationView.as_view(), name="register_student"),
     path("staff/enrollment/<int:enrollment_id>/subjects/", views.EnrollmentSubjectOfferingView.as_view(), name="enrollment_subjects"),
     path("staff/bulk-register/", views.StudentCSVRegistrationView.as_view(), name="bulk_register"),
