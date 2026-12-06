@@ -212,6 +212,27 @@ class Phase6VerificationTests(TestCase):
         self.assertContains(response, "HIST-001")
         self.assertContains(response, historic_class.name)
 
+        saved = self.client.post(
+            reverse("staff:teacher_score_entry", args=[assignment.pk]),
+            {
+                "term_id": str(historic_term.pk),
+                "scores-TOTAL_FORMS": "1",
+                "scores-INITIAL_FORMS": "0",
+                "scores-MIN_NUM_FORMS": "0",
+                "scores-MAX_NUM_FORMS": "500",
+                "scores-0-student_id": str(self.student.pk),
+                "scores-0-ca_score": "15",
+                "scores-0-exam_score": "45",
+            },
+        )
+        self.assertEqual(saved.status_code, 302)
+        historic_entry = ResultEntry.objects.get(
+            student=self.student, term=historic_term, subject=self.math
+        )
+        self.assertEqual(str(historic_entry.ca_score), "15.0")
+        self.math_entry.refresh_from_db()
+        self.assertEqual(str(self.math_entry.ca_score), "20.0")
+
     def test_admin_publication_requires_every_offered_subject_verified(self):
         ready, missing = services.result_verification_readiness(self.student, self.term)
         self.assertFalse(ready)
