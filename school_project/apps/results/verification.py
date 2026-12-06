@@ -84,8 +84,8 @@ def verification_dashboard(request):
     is_it_staff = _is_it_staff(request.user)
     teacher = None if is_it_staff else _teacher_profile(request.user)
     terms = Term.objects.select_related("session").order_by("-session__start_date", "name")
-    selected_term_id = request.GET.get("term")
-    selected_term = terms.filter(pk=selected_term_id).first() if selected_term_id else (
+    selected_term_id = request.GET.get("term", "")
+    selected_term = terms.filter(pk=selected_term_id).first() if selected_term_id.isdigit() else (
         terms.filter(is_current=True).first() or terms.first()
     )
     entries = ResultEntry.objects.none()
@@ -102,12 +102,12 @@ def verification_dashboard(request):
         if is_it_staff:
             classroom_id = request.GET.get("classroom")
             subject_id = request.GET.get("subject")
-            if classroom_id:
+            if classroom_id and classroom_id.isdigit():
                 entries = entries.filter(
                     student__enrollments__academic_session=selected_term.session,
                     student__enrollments__classroom_id=classroom_id,
                 )
-            if subject_id:
+            if subject_id and subject_id.isdigit():
                 entries = entries.filter(subject_id=subject_id)
             classrooms = list(
                 StudentEnrollment.objects.filter(
