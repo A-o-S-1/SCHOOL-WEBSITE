@@ -138,17 +138,26 @@ def verification_dashboard(request):
 def verify_result_entry(request, entry_id):
     if request.method != "POST":
         raise PermissionDenied
+    entry_scope = ResultEntry.objects.filter(pk=entry_id).values(
+        "student_id", "term_id"
+    ).first()
+    if entry_scope is None:
+        from django.http import Http404
+        raise Http404
+    # Lock the summary first, matching score-entry and publication lock order.
+    summary = TermResult.objects.select_for_update().filter(
+        student_id=entry_scope["student_id"],
+        term_id=entry_scope["term_id"],
+    ).first()
+    if summary and summary.is_published:
+        messages.error(request, "This result has already been published and cannot be re-verified.")
+        return redirect(f"{reverse('results:verification_dashboard')}?term={entry_scope['term_id']}")
     entry = get_object_or_404(
         ResultEntry.objects.select_for_update().select_related("term", "subject", "student"),
         pk=entry_id,
     )
     if not _is_it_staff(request.user) and not _teacher_can_verify(request.user, entry):
         raise PermissionDenied
-    if TermResult.objects.filter(
-        student_id=entry.student_id, term_id=entry.term_id, is_published=True
-    ).exists():
-        messages.error(request, "This result has already been published and cannot be re-verified.")
-        return redirect(f"{reverse('results:verification_dashboard')}?term={entry.term_id}")
     enrollment = StudentEnrollment.objects.filter(
         student_id=entry.student_id,
         academic_session_id=entry.term.session_id,
