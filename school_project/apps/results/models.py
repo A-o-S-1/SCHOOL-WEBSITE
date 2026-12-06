@@ -746,6 +746,15 @@ class TermResult(models.Model):
             raise ValidationError(
                 "An incomplete term result cannot be published or finalised."
             )
+        if self.is_published:
+            from .services import result_verification_readiness
+            ready, missing = result_verification_readiness(self.student, self.term)
+            if not ready:
+                detail = ", ".join(missing[:5])
+                raise ValidationError(
+                    "A result cannot be published until every offered subject is verified. "
+                    + detail
+                )
         if bool(self.approved_by_id) != bool(self.approved_at):
             raise ValidationError(
                 "A result approval must record both the approving administrator and timestamp."
