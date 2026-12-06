@@ -439,7 +439,7 @@ class TermResultAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "term", "average",
-        "position_in_class", "is_published", "approved_by", "approved_at", "is_blocked", "print_link",
+        "position_in_class", "verification_status", "is_published", "approved_by", "approved_at", "is_blocked", "print_link",
     )
     list_filter = ("term", TermEnrollmentClassFilter, "is_published", "is_blocked")
     search_fields = (
@@ -458,6 +458,13 @@ class TermResultAdmin(admin.ModelAdmin):
         return obj.student.enrollments.filter(
             academic_session_id=obj.term.session_id
         ).values_list("admission_number", flat=True).first() or "—"
+
+    @admin.display(description="Verification status")
+    def verification_status(self, obj):
+        ready, missing = services.result_verification_readiness(obj.student, obj.term)
+        if ready:
+            return "All offered subjects verified"
+        return f"{len(missing)} pending / missing"
 
     def print_link(self, obj):
         url = reverse("results:staff_result_print", args=[obj.student_id, obj.term_id])
