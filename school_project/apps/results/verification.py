@@ -56,9 +56,7 @@ def _verification_access(view_func):
 def verification_login(request):
     if request.user.is_authenticated:
         return redirect("results:verification_dashboard")
-    return render(request, "results/staff/verification_login.html", {
-        "next_url": request.GET.get("next", reverse("results:verification_dashboard")),
-    })
+    return render(request, "results/staff/verification_login.html")
 
 
 def _teacher_can_verify(user, entry):
