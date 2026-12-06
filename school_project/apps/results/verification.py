@@ -45,7 +45,6 @@ def _verification_access(view_func):
     @wraps(view_func)
     def wrapped(request, *args, **kwargs):
         if not request.user.is_authenticated:
-            from django.contrib.auth.views import redirect_to_login
             return redirect(f"{reverse('results:verification_login')}?next={request.get_full_path()}")
         if not _is_it_staff(request.user) and _teacher_profile(request.user) is None:
             raise PermissionDenied
