@@ -130,8 +130,11 @@ button:focus-visible {
     text-decoration: none;
     padding: 0.25rem 0;
 }
-.brand__mark { display: flex; align-items: center; }
-.brand__mark img { display: block; }
+.brand__mark { display: flex; align-items: center; flex: 0 0 auto; }
+.brand__mark img { display: block; width: 76px; height: 76px; object-fit: contain; }
+@media (max-width: 700px) {
+    .brand__mark img { width: 64px; height: 64px; }
+}
 .site-footer__crest { margin-bottom: 0.75rem; }
 
 .nav-toggle {
@@ -1044,3 +1047,23 @@ input[name="website"] {
 .master-sheet-table th:first-child { background: var(--color-navy); }
 .master-sheet-table tbody tr:nth-child(even) td { background: #FAF8F3; }
 .master-sheet-table tbody tr:nth-child(even) td:first-child { background: #F3F1EA; }
+
+
+/* Phase 6 — live score-entry total */
+.score-total {
+    display: inline-flex;
+    min-width: 3.5rem;
+    min-height: 2.25rem;
+    align-items: center;
+    justify-content: center;
+    padding: 0.3rem 0.65rem;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+.score-total--empty { background: #F3F4F6; color: #6B7280; border-color: #D1D5DB; }
+.score-total--red { background: #FEE2E2; color: #991B1B; border-color: #FCA5A5; }
+.score-total--orange { background: #C65D21; color: #FFFFFF; border-color: #A94714; }
+.score-total--yellow { background: #FEF3C7; color: #854D0E; border-color: #FDE047; }
+.score-total--green { background: #DCFCE7; color: #166534; border-color: #86EFAC; }

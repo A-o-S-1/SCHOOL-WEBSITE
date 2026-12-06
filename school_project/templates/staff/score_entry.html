@@ -1,5 +1,36 @@
 {% extends "base.html" %}
 {% block title %}Online Score Entry — {{ school_info.school_name }}{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+  "use strict";
+  document.querySelectorAll(".staff-results-table tbody tr").forEach(function (row) {
+    const ca = row.querySelector('input[name$="-ca_score"]');
+    const exam = row.querySelector('input[name$="-exam_score"]');
+    const output = row.querySelector("[data-score-total]");
+    if (!ca || !exam || !output) return;
+    function updateTotal() {
+      const a = ca.value.trim() === "" ? null : Number(ca.value);
+      const b = exam.value.trim() === "" ? null : Number(exam.value);
+      if (a === null || b === null || !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || a > 30 || b < 0 || b > 70) {
+        output.textContent = "—";
+        output.className = "score-total score-total--empty";
+        return;
+      }
+      const total = a + b;
+      output.textContent = Number.isInteger(total) ? String(total) : total.toFixed(1);
+      const band = total <= 34 ? "red" : total <= 39 ? "orange" : total <= 49 ? "yellow" : "green";
+      output.className = "score-total score-total--" + band;
+    }
+    ca.addEventListener("input", updateTotal);
+    exam.addEventListener("input", updateTotal);
+    updateTotal();
+  });
+})();
+</script>
+{% endblock %}
+
 {% block content %}
 <section class="container" style="padding:2.5rem 1rem;">
   <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;align-items:center;">
@@ -39,7 +70,7 @@
     {% if formset.non_form_errors %}<div role="alert">{{ formset.non_form_errors }}</div>{% endif %}
     <div style="overflow-x:auto;">
       <table class="staff-results-table">
-        <thead><tr><th>#</th><th>Admission No.</th><th>Student</th><th>CA / 30</th><th>Exam / 70</th></tr></thead>
+        <thead><tr><th>#</th><th>Admission No.</th><th>Student</th><th>CA / 30</th><th>Exam / 70</th><th>Total / 100</th></tr></thead>
         <tbody>
         {% for row in rows %}
           <tr>
@@ -48,6 +79,7 @@
             <td>{{ row.enrollment.student.full_name }}{{ row.form.student_id }}</td>
             <td>{{ row.form.ca_score }}{% if row.form.ca_score.errors %}<div role="alert">{{ row.form.ca_score.errors }}</div>{% endif %}</td>
             <td>{{ row.form.exam_score }}{% if row.form.exam_score.errors %}<div role="alert">{{ row.form.exam_score.errors }}</div>{% endif %}{{ row.form.non_field_errors }}</td>
+            <td><output class="score-total score-total--empty" data-score-total aria-live="polite">—</output></td>
           </tr>
         {% endfor %}
         </tbody>
@@ -58,7 +90,7 @@
     </div>
   </form>
   {% else %}
-    <p>No editable students are available for this class, subject and term. Check that the students have active session enrolments and this subject is marked Offered.</p>
+    <p>No editable students are available for this class, subject and term. Check that the students have an eligible enrolment for this session and this subject is marked Offered.</p>
   {% endif %}
 </section>
 {% endblock %}

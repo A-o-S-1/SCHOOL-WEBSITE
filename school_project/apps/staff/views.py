@@ -12,7 +12,7 @@ from django.views.generic import ListView
 
 from apps.results.models import (
     AcademicSession, EnrollmentSubjectOffering, ResultEntry, ResultEntryAudit,
-    StudentEnrollment, Term, TermResult,
+    ResultEntryVerificationAudit, StudentEnrollment, Term, TermResult,
 )
 from apps.results.services import recalculate_term_result_totals_bulk
 from .forms import AdminSelfAssignmentForm, ScoreInputForm, TeacherAuthenticationForm
@@ -75,10 +75,10 @@ def _teacher_profile(request):
 def teacher_dashboard(request):
     profile = _teacher_profile(request)
     teaching_assignments = TeachingAssignment.objects.filter(
-        teacher=profile, is_active=True, academic_session__is_current=True
+        teacher=profile, is_active=True, 
     ).select_related("academic_session", "classroom", "subject")
     class_assignments = ClassTeacherAssignment.objects.filter(
-        teacher=profile, is_active=True, academic_session__is_current=True
+        teacher=profile, is_active=True, 
     ).select_related("academic_session", "classroom")
     return render(request, "staff/teacher_dashboard.html", {
         "teacher": profile,
@@ -130,14 +130,12 @@ def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=Fals
         profile = _teacher_profile(request)
         queryset = TeachingAssignment.objects.filter(
             pk=assignment_id, teacher=profile, is_active=True,
-            academic_session__is_current=True,
         ).select_related("academic_session", "classroom", "subject", "teacher")
     else:
         if not _admin_score_entry_allowed(request.user):
             raise PermissionDenied
         queryset = AdminScoreAssignment.objects.filter(
             pk=assignment_id, user=request.user, is_active=True,
-            academic_session__is_current=True,
         ).select_related("academic_session", "classroom", "subject", "user")
     if lock:
         queryset = queryset.select_for_update()
@@ -145,12 +143,16 @@ def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=Fals
 
 
 def _score_roster(assignment, term):
-    """Only active enrolments with an explicit Offered row enter the score grid."""
+    """Use active current-session or active/completed historical enrolments with Offered rows."""
+    enrollment_filters = {
+        "academic_session": assignment.academic_session,
+        "classroom": assignment.classroom,
+        "status__in": (["active"] if assignment.academic_session.is_current else ["active", "completed"]),
+    }
+    if assignment.academic_session.is_current:
+        enrollment_filters["student__is_active"] = True
     enrollments = StudentEnrollment.objects.filter(
-        academic_session=assignment.academic_session,
-        classroom=assignment.classroom,
-        status="active",
-        student__is_active=True,
+        **enrollment_filters
     ).select_related("student").order_by("student__last_name", "student__first_name")
     offered_ids = EnrollmentSubjectOffering.objects.filter(
         enrollment__in=enrollments,
@@ -211,11 +213,16 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             request, assignment_kind, assignment_id, lock=True
                         )
                         # Lock the exact session enrolments before revalidating the roster.
+                        locked_enrollment_filters = {
+                            "academic_session": assignment.academic_session,
+                            "classroom": assignment.classroom,
+                            "student_id__in": expected_ids,
+                            "status__in": (["active"] if assignment.academic_session.is_current else ["active", "completed"]),
+                        }
+                        if assignment.academic_session.is_current:
+                            locked_enrollment_filters["student__is_active"] = True
                         locked_enrollments = list(StudentEnrollment.objects.select_for_update().filter(
-                            academic_session=assignment.academic_session,
-                            classroom=assignment.classroom,
-                            student_id__in=expected_ids,
-                            status="active",
+                            **locked_enrollment_filters
                         ).select_related("student").order_by("student_id"))
                         current_roster, _ = _score_roster(assignment, term)
                         current_ids = {row.student_id for row in current_roster}
@@ -246,7 +253,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             term=term, subject=assignment.subject, student_id__in=expected_ids
                         ).order_by("student_id")}
                         enrollment_by_student = {row.student_id: row for row in locked_enrollments}
-                        changed_entries, audit_events, new_entries, updated_entries = [], [], [], []
+                        changed_entries, audit_events, new_entries, updated_entries, invalidation_events = [], [], [], [], []
                         for form in formset.forms:
                             data = form.cleaned_data
                             ca, exam = data["ca_score"], data["exam_score"]
@@ -265,6 +272,12 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                                 previous_ca, previous_exam = entry.ca_score, entry.exam_score
                                 if previous_ca == ca and previous_exam == exam:
                                     continue
+                                if entry.verified_by_id:
+                                    invalidation_events.append(ResultEntryVerificationAudit(
+                                        result_entry=entry, actor=request.user, action="invalidated",
+                                    ))
+                                    entry.verified_by = None
+                                    entry.verified_at = None
                                 entry.ca_score, entry.exam_score = ca, exam
                                 updated_entries.append(entry)
                                 action = "updated"
@@ -280,7 +293,13 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             ResultEntry.objects.bulk_create(new_entries, batch_size=500)
                         if updated_entries:
                             ResultEntry.objects.bulk_update(
-                                updated_entries, ["ca_score", "exam_score"], batch_size=500
+                                updated_entries,
+                                ["ca_score", "exam_score", "verified_by", "verified_at"],
+                                batch_size=500,
+                            )
+                        if invalidation_events:
+                            ResultEntryVerificationAudit.objects.bulk_create(
+                                invalidation_events, batch_size=500
                             )
                         if audit_events:
                             ResultEntryAudit.objects.bulk_create(audit_events, batch_size=500)
@@ -318,10 +337,19 @@ def _score_entry_page(request, assignment_kind, assignment_id):
         "formset": formset,
         "published_count": published_count,
         "excluded_count": StudentEnrollment.objects.filter(
-            academic_session=assignment.academic_session,
-            classroom=assignment.classroom,
-            status="active", student__is_active=True,
-        ).count() - len(roster) - published_count,
+    academic_session=assignment.academic_session,
+    classroom=assignment.classroom,
+    status__in=(
+        ["active"]
+        if assignment.academic_session.is_current
+        else ["active", "completed"]
+    ),
+    **(
+        {"student__is_active": True}
+        if assignment.academic_session.is_current
+        else {}
+    ),
+).count() - len(roster) - published_count,
         "is_admin_entry": assignment_kind == "admin",
     })
 
@@ -355,7 +383,7 @@ def admin_score_assignments(request):
         messages.success(request, "You have assigned this class and subject to yourself for score entry.")
         return redirect("staff:admin_score_assignments")
     assignments = AdminScoreAssignment.objects.filter(
-        user=request.user, is_active=True, academic_session__is_current=True
+        user=request.user, is_active=True, 
     ).select_related("academic_session", "classroom", "subject")
     return render(request, "staff/admin_score_assignments.html", {
         "form": form, "assignments": assignments,

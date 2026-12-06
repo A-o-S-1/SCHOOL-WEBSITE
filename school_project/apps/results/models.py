@@ -583,6 +583,16 @@ class ResultEntry(models.Model):
     ca_score = models.DecimalField(max_digits=5, decimal_places=1, default=0, help_text="Continuous assessment score (out of 30).")
     exam_score = models.DecimalField(max_digits=5, decimal_places=1, default=0, help_text="Examination score (out of 70).")
 
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="verified_result_entries",
+    )
+    verified_at = models.DateTimeField(blank=True, null=True)
+
+
     position_in_subject = models.CharField(
         max_length=10, blank=True,
         help_text="e.g. 1st, 2nd — recalculated by the 'Recalculate positions' admin action.",
@@ -605,6 +615,11 @@ class ResultEntry(models.Model):
             raise ValidationError({"ca_score": "CA score cannot exceed 30."})
         if self.exam_score is not None and self.exam_score > 70:
             raise ValidationError({"exam_score": "Exam score cannot exceed 70."})
+
+        if bool(self.verified_by_id) != bool(self.verified_at):
+            raise ValidationError(
+                "A verified score must record both the verifying staff member and timestamp."
+            )
 
         if self.pk and not self._state.adding:
             original = type(self)._base_manager.using(self._state.db or "default").filter(
@@ -700,6 +715,16 @@ class TermResult(models.Model):
         default=False,
         help_text="Marks this result approved for release; access remains staff-only.",
     )
+
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        blank=True,
+        null=True,
+        related_name="approved_term_results",
+    )
+    approved_at = models.DateTimeField(blank=True, null=True)
+
     is_blocked = models.BooleanField(
         default=False,
         help_text="Withholds this result from IT dashboard print actions (e.g. a fees hold).",
@@ -714,12 +739,22 @@ class TermResult(models.Model):
     class Meta:
         unique_together = ["student", "term"]
         ordering = ["-term__session__start_date", "position_in_class"]
+        permissions = [
+            (
+                "approve_term_results",
+                "Can approve, publish, and unpublish term results",
+            ),
+        ]
 
     def clean(self):
         super().clean()
         if self.is_published and self.is_incomplete:
             raise ValidationError(
                 "An incomplete term result cannot be published or finalised."
+            )
+        if bool(self.approved_by_id) != bool(self.approved_at):
+            raise ValidationError(
+                "A result approval must record both the approving administrator and timestamp."
             )
 
     def save(self, *args, **kwargs):
@@ -1142,3 +1177,39 @@ class ResultEntryAudit(models.Model):
 
     def __str__(self):
         return f"{self.result_entry} — {self.action} by {self.actor}"
+
+
+class ResultEntryVerificationAudit(models.Model):
+    """Append-only history of subject-score verification and invalidation."""
+
+    ACTION_CHOICES = [
+        ("verified", "Verified"),
+        ("invalidated", "Verification invalidated by score change"),
+    ]
+
+    result_entry = models.ForeignKey(
+        ResultEntry,
+        on_delete=models.PROTECT,
+        related_name="verification_audit_events",
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="result_verification_audit_events",
+    )
+    action = models.CharField(max_length=12, choices=ACTION_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError("Result verification audit events are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Result verification audit events cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.result_entry_id}: {self.action} ({self.created_at})"

@@ -34,7 +34,7 @@ class AdminSelfAssignmentForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["academic_session"].queryset = AcademicSession.objects.filter(is_current=True)
+        self.fields["academic_session"].queryset = AcademicSession.objects.all().order_by("-start_date")
         self.fields["classroom"].queryset = ClassRoom.objects.all()
         self.fields["subject"].queryset = Subject.objects.all()
         self.fields["classroom"].help_text = "Select any class you are authorised to administer."

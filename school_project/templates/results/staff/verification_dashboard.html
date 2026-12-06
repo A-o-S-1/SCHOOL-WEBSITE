@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+
+{% block title %}Result Verification — {{ school_info.school_name }}{% endblock %}
+
+{% block content %}
+<section class="container" style="padding:2.5rem 1rem;">
+  <p class="eyebrow">{% if is_it_staff %}IT Staff{% else %}Teacher Portal{% endif %}</p>
+  <h1>Subject Score Verification</h1>
+  <p>Review each entered subject score. A result cannot be approved and published until every subject offered to that student for the selected session has been verified.</p>
+
+  <form method="get" class="staff-filter-panel" style="display:flex;gap:1rem;flex-wrap:wrap;align-items:end;margin:1.5rem 0;">
+    <div>
+      <label for="term">Academic term</label>
+      <select id="term" name="term" required>
+        {% for item in terms %}
+          <option value="{{ item.pk }}" {% if selected_term and item.pk == selected_term.pk %}selected{% endif %}>{{ item.session.label }} — {{ item.get_name_display }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% if is_it_staff %}
+    <div>
+      <label for="classroom">Class (optional)</label>
+      <select id="classroom" name="classroom">
+        <option value="">All classes</option>
+        {% for classroom_id, classroom_name in classrooms %}
+          <option value="{{ classroom_id }}" {% if selected_classroom == classroom_id|stringformat:"s" %}selected{% endif %}>{{ classroom_name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label for="subject">Subject (optional)</label>
+      <select id="subject" name="subject">
+        <option value="">All subjects</option>
+        {% for subject_id, subject_name in subjects %}
+          <option value="{{ subject_id }}" {% if selected_subject == subject_id|stringformat:"s" %}selected{% endif %}>{{ subject_name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
+    <button class="btn btn--primary" type="submit">Filter scores</button>
+  </form>
+
+  {% if selected_term %}
+  <p><strong>{{ selected_term.session.label }} · {{ selected_term.get_name_display }}</strong> — {{ entries|length }} subject score record(s)</p>
+  <div style="overflow-x:auto;">
+    <table class="staff-results-table">
+      <thead>
+        <tr><th>Student</th><th>Subject</th><th>CA / 30</th><th>Exam / 70</th><th>Total / 100</th><th>Verification</th><th>Action</th></tr>
+      </thead>
+      <tbody>
+        {% for entry in entries %}
+        <tr>
+          <td>{{ entry.student.full_name }}</td>
+          <td>{{ entry.subject.name }}</td>
+          <td>{{ entry.ca_score }}</td>
+          <td>{{ entry.exam_score }}</td>
+          <td>{{ entry.total_score }}</td>
+          <td>
+            {% if entry.student_id in published_student_ids %}
+              <strong>Published — locked</strong>
+            {% elif entry.verified_at and entry.verified_by_id %}
+              <strong>Verified</strong><br>
+              <small>{{ entry.verified_by.get_full_name|default:entry.verified_by.get_username }}</small><br>
+              <small>{{ entry.verified_at|date:"d M Y, H:i" }}</small>
+            {% else %}
+              <span>Awaiting verification</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if not entry.verified_at and entry.student_id not in published_student_ids %}
+            <form method="post" action="{% url 'results:verify_result_entry' entry.pk %}">
+              {% csrf_token %}
+              <button class="btn btn--primary" type="submit">Verify score</button>
+            </form>
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="7">No entered subject scores are available in this term and scope.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if entries_page.has_other_pages %}
+  <nav class="staff-pagination no-print" aria-label="Verification pages" style="margin-top:1rem;">
+    {% if entries_page.has_previous %}<a href="?{% if request.GET %}{{ request.GET.urlencode }}&amp;{% endif %}page={{ entries_page.previous_page_number }}">Previous</a>{% endif %}
+    <span>Page {{ entries_page.number }} of {{ entries_page.paginator.num_pages }}</span>
+    {% if entries_page.has_next %}<a href="?{% if request.GET %}{{ request.GET.urlencode }}&amp;{% endif %}page={{ entries_page.next_page_number }}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
+  {% else %}
+    <p>No academic terms have been configured yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

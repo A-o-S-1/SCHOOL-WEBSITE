@@ -6,6 +6,7 @@ from django.db.models import F, Prefetch
 from django.http import HttpResponse
 from django.urls import reverse
 from django.utils.html import format_html
+from django.utils import timezone
 
 from . import services
 from .models import (
@@ -19,6 +20,7 @@ from .models import (
     PsychomotorSkill,
     ResultEntry,
     ResultEntryAudit,
+    ResultEntryVerificationAudit,
     SessionResult,
     Student,
     StudentEnrollment,
@@ -392,7 +394,7 @@ class ResultEntryAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "subject", "term",
-        "ca_score", "exam_score", "total_display", "grade_display",
+        "ca_score", "exam_score", "total_display", "grade_display", "verified_by", "verified_at",
     )
     list_filter = ("term", "subject", TermEnrollmentClassFilter)
     search_fields = (
@@ -433,10 +435,11 @@ class ResultEntryAdmin(admin.ModelAdmin):
 
 @admin.register(TermResult)
 class TermResultAdmin(admin.ModelAdmin):
+    readonly_fields = ("is_published", "approved_by", "approved_at")
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "term", "average",
-        "position_in_class", "is_published", "is_blocked", "print_link",
+        "position_in_class", "verification_status", "is_published", "approved_by", "approved_at", "is_blocked", "print_link",
     )
     list_filter = ("term", TermEnrollmentClassFilter, "is_published", "is_blocked")
     search_fields = (
@@ -445,6 +448,32 @@ class TermResultAdmin(admin.ModelAdmin):
     )
     list_editable = ("is_blocked",)
     actions = ["publish_results", "unpublish_results", "recalculate_summary", "recalculate_positions"]
+
+    def _can_approve_results(self, request):
+        user = request.user
+        if not user.is_authenticated or not user.is_active:
+            return False
+        return user.is_superuser or (
+            user.has_perm("results.approve_term_results")
+            and user.has_perm("results.change_termresult")
+        )
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not self._can_approve_results(request):
+            actions.pop("publish_results", None)
+            actions.pop("unpublish_results", None)
+        return actions
+
+    def _deny_approval_action(self, request):
+        if self._can_approve_results(request):
+            return False
+        self.message_user(
+            request,
+            "You do not have permission to approve or publish term results.",
+            messages.ERROR,
+        )
+        return True
 
     @admin.display(description="Student")
     def student_name(self, obj):
@@ -456,6 +485,13 @@ class TermResultAdmin(admin.ModelAdmin):
             academic_session_id=obj.term.session_id
         ).values_list("admission_number", flat=True).first() or "—"
 
+    @admin.display(description="Verification status")
+    def verification_status(self, obj):
+        ready, missing = services.result_verification_readiness(obj.student, obj.term)
+        if ready:
+            return "All offered subjects verified"
+        return f"{len(missing)} pending / missing"
+
     def print_link(self, obj):
         url = reverse("results:staff_result_print", args=[obj.student_id, obj.term_id])
         return format_html('<a href="{}" target="_blank">Print &rarr;</a>', url)
@@ -463,22 +499,53 @@ class TermResultAdmin(admin.ModelAdmin):
 
     @transaction.atomic
     def publish_results(self, request, queryset):
-        # Match score entry's lock order: TermResult rows first, sorted by PK.
-        locked = list(queryset.select_for_update().order_by("pk"))
-        incomplete_count = sum(1 for row in locked if row.is_incomplete)
-        publish_ids = [row.pk for row in locked if not row.is_incomplete]
-        updated = TermResult.objects.filter(pk__in=publish_ids, is_incomplete=False).update(is_published=True)
-        message = f"Published {updated} complete result(s)."
+        if self._deny_approval_action(request):
+            return
+        # Keep the same summary-row lock order as online score entry.
+        locked = list(queryset.select_for_update().select_related("student", "term").order_by("pk"))
+        published = 0
+        incomplete_count = 0
+        unverified_count = 0
+        for row in locked:
+            if row.is_published:
+                continue
+            if row.is_incomplete:
+                incomplete_count += 1
+                continue
+            ready, missing_subjects = services.result_verification_readiness(row.student, row.term)
+            if not ready:
+                unverified_count += 1
+                continue
+            row.is_published = True
+            row.approved_by = request.user
+            row.approved_at = timezone.now()
+            row.save(update_fields=["is_published", "approved_by", "approved_at", "generated_at"])
+            published += 1
+        message = f"Approved and published {published} result(s)."
         if incomplete_count:
-            message += f" {incomplete_count} incomplete result(s) were not published."
-        self.message_user(request, message, messages.WARNING if incomplete_count else messages.SUCCESS)
-    publish_results.short_description = "Publish selected results"
+            message += f" {incomplete_count} incomplete result(s) were blocked."
+        if unverified_count:
+            message += f" {unverified_count} result(s) were blocked because one or more offered subjects are not verified."
+        self.message_user(
+            request, message,
+            messages.WARNING if incomplete_count or unverified_count else messages.SUCCESS,
+        )
+    publish_results.short_description = "Approve and publish selected verified results"
 
     @transaction.atomic
     def unpublish_results(self, request, queryset):
+        if self._deny_approval_action(request):
+            return
         locked = list(queryset.select_for_update().order_by("pk"))
-        updated = TermResult.objects.filter(pk__in=[row.pk for row in locked]).update(is_published=False)
-        self.message_user(request, f"Unpublished {updated} result(s).", messages.SUCCESS)
+        updated = 0
+        for row in locked:
+            if row.is_published:
+                row.is_published = False
+                row.approved_by = None
+                row.approved_at = None
+                row.save(update_fields=["is_published", "approved_by", "approved_at", "generated_at"])
+                updated += 1
+        self.message_user(request, f"Unpublished {updated} result(s) and cleared their approval metadata.", messages.SUCCESS)
     unpublish_results.short_description = "Unpublish selected results"
 
     def recalculate_summary(self, request, queryset):
@@ -607,6 +674,28 @@ class ResultEntryAuditAdmin(admin.ModelAdmin):
     list_filter = ("source", "action", "created_at")
     search_fields = ("actor__username", "result_entry__student__first_name", "result_entry__student__last_name", "result_entry__subject__name")
     readonly_fields = ("result_entry", "actor", "action", "source", "previous_ca_score", "previous_exam_score", "new_ca_score", "new_exam_score", "created_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ResultEntryVerificationAudit)
+class ResultEntryVerificationAuditAdmin(admin.ModelAdmin):
+    list_display = ("result_entry", "action", "actor", "created_at")
+    list_filter = ("action", "created_at")
+    search_fields = (
+        "actor__username",
+        "result_entry__student__first_name",
+        "result_entry__student__last_name",
+        "result_entry__subject__name",
+    )
+    readonly_fields = ("result_entry", "action", "actor", "created_at")
 
     def has_add_permission(self, request):
         return False

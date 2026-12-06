@@ -3,17 +3,18 @@
 {% block content %}
 <section class="container" style="padding:2.5rem 1rem;">
   <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;align-items:center;">
-    <div><p class="eyebrow">Teacher Portal</p><h1>Welcome, {{ teacher.full_name }}</h1><p>Your active responsibilities for the current academic session.</p></div>
+    <div><p class="eyebrow">Teacher Portal</p><h1>Welcome, {{ teacher.full_name }}</h1>
+      <p><a class="btn btn--outline-dark" href="{% url 'results:verification_dashboard' %}">Verify subject scores</a></p><p>Your active teaching and class responsibilities across configured academic sessions.</p></div>
     <div style="display:flex;gap:.75rem;flex-wrap:wrap;"><a class="btn btn--outline-dark" href="{% url 'staff:teacher_password_change' %}">Change password</a><form method="post" action="{% url 'results:staff_logout' %}">{% csrf_token %}<button class="btn btn--outline-dark" type="submit">Log out</button></form></div>
   </div>
   <section style="margin-top:2rem;"><h2>Subject assignments</h2>
     <div style="overflow-x:auto;"><table class="staff-results-table"><thead><tr><th>Session</th><th>Class</th><th>Subject</th><th>Status</th><th>Score entry</th></tr></thead><tbody>
-    {% for assignment in teaching_assignments %}<tr><td>{{ assignment.academic_session.label }}</td><td>{{ assignment.classroom.name }}</td><td>{{ assignment.subject.name }}</td><td>Active</td><td><a class="btn btn--outline-dark" href="{% url 'staff:teacher_score_entry' assignment.id %}">Enter scores</a></td></tr>{% empty %}<tr><td colspan="5">No active subject assignments for the current session.</td></tr>{% endfor %}
+    {% for assignment in teaching_assignments %}<tr><td>{{ assignment.academic_session.label }}</td><td>{{ assignment.classroom.name }}</td><td>{{ assignment.subject.name }}</td><td>Active</td><td><a class="btn btn--outline-dark" href="{% url 'staff:teacher_score_entry' assignment.id %}">Enter scores</a></td></tr>{% empty %}<tr><td colspan="5">No active subject assignments are currently available.</td></tr>{% endfor %}
     </tbody></table></div>
   </section>
   <section style="margin-top:2rem;"><h2>Class teacher responsibilities</h2>
     <div style="overflow-x:auto;"><table class="staff-results-table"><thead><tr><th>Session</th><th>Class</th><th>Status</th></tr></thead><tbody>
-    {% for assignment in class_assignments %}<tr><td>{{ assignment.academic_session.label }}</td><td>{{ assignment.classroom.name }}</td><td>Active</td></tr>{% empty %}<tr><td colspan="3">No active class teacher responsibilities for the current session.</td></tr>{% endfor %}
+    {% for assignment in class_assignments %}<tr><td>{{ assignment.academic_session.label }}</td><td>{{ assignment.classroom.name }}</td><td>Active</td></tr>{% empty %}<tr><td colspan="3">No active class teacher responsibilities are currently available.</td></tr>{% endfor %}
     </tbody></table></div>
   </section>
 </section>
