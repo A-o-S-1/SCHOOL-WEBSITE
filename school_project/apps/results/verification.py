@@ -34,7 +34,7 @@ def _is_it_staff(user):
 
 
 def _teacher_profile(user):
-    if not user.is_authenticated or user.is_staff or user.is_superuser:
+    if not user.is_authenticated or not user.is_active or user.is_staff or user.is_superuser:
         return None
     if not user.groups.filter(name="Teachers").exists():
         return None
