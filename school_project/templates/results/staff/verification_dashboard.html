@@ -56,16 +56,18 @@
           <td>{{ entry.exam_score }}</td>
           <td>{{ entry.total_score }}</td>
           <td>
-            {% if entry.verified_at %}
+            {% if entry.student_id in published_student_ids %}
+              <strong>Published — locked</strong>
+            {% elif entry.verified_at and entry.verified_by_id %}
               <strong>Verified</strong><br>
-              <small>{% if entry.verified_by %}{{ entry.verified_by.get_full_name|default:entry.verified_by.get_username }}{% else %}Former staff account{% endif %}</small><br>
+              <small>{{ entry.verified_by.get_full_name|default:entry.verified_by.get_username }}</small><br>
               <small>{{ entry.verified_at|date:"d M Y, H:i" }}</small>
             {% else %}
               <span>Awaiting verification</span>
             {% endif %}
           </td>
           <td>
-            {% if not entry.verified_at %}
+            {% if not entry.verified_at and entry.student_id not in published_student_ids %}
             <form method="post" action="{% url 'results:verify_result_entry' entry.pk %}">
               {% csrf_token %}
               <button class="btn btn--primary" type="submit">Verify score</button>
