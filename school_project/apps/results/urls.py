@@ -8,6 +8,7 @@ urlpatterns = [
     path("staff/login/", views.StaffLoginView.as_view(), name="staff_login"),
     path("staff/logout/", views.StaffLogoutView.as_view(), name="staff_logout"),
     path("staff/dashboard/", views.StaffDashboardView.as_view(), name="staff_dashboard"),
+    path("staff/verification/login/", verification.verification_login, name="verification_login"),
     path("staff/verification/", verification.verification_dashboard, name="verification_dashboard"),
     path("staff/verification/<int:entry_id>/verify/", verification.verify_result_entry, name="verify_result_entry"),
     path("staff/register-student/", views.StaffStudentRegistrationView.as_view(), name="register_student"),
