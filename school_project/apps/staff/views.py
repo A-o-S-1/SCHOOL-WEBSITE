@@ -75,10 +75,10 @@ def _teacher_profile(request):
 def teacher_dashboard(request):
     profile = _teacher_profile(request)
     teaching_assignments = TeachingAssignment.objects.filter(
-        teacher=profile, is_active=True, academic_session__is_current=True
+        teacher=profile, is_active=True, 
     ).select_related("academic_session", "classroom", "subject")
     class_assignments = ClassTeacherAssignment.objects.filter(
-        teacher=profile, is_active=True, academic_session__is_current=True
+        teacher=profile, is_active=True, 
     ).select_related("academic_session", "classroom")
     return render(request, "staff/teacher_dashboard.html", {
         "teacher": profile,
@@ -130,14 +130,14 @@ def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=Fals
         profile = _teacher_profile(request)
         queryset = TeachingAssignment.objects.filter(
             pk=assignment_id, teacher=profile, is_active=True,
-            academic_session__is_current=True,
+            ,
         ).select_related("academic_session", "classroom", "subject", "teacher")
     else:
         if not _admin_score_entry_allowed(request.user):
             raise PermissionDenied
         queryset = AdminScoreAssignment.objects.filter(
             pk=assignment_id, user=request.user, is_active=True,
-            academic_session__is_current=True,
+            ,
         ).select_related("academic_session", "classroom", "subject", "user")
     if lock:
         queryset = queryset.select_for_update()
@@ -355,7 +355,7 @@ def admin_score_assignments(request):
         messages.success(request, "You have assigned this class and subject to yourself for score entry.")
         return redirect("staff:admin_score_assignments")
     assignments = AdminScoreAssignment.objects.filter(
-        user=request.user, is_active=True, academic_session__is_current=True
+        user=request.user, is_active=True, 
     ).select_related("academic_session", "classroom", "subject")
     return render(request, "staff/admin_score_assignments.html", {
         "form": form, "assignments": assignments,
