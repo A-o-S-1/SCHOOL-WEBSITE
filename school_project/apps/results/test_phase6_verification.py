@@ -127,6 +127,15 @@ class Phase6VerificationTests(TestCase):
         self.english_entry.refresh_from_db()
         self.assertIsNone(self.english_entry.verified_at)
 
+    def test_administrator_approval_role_does_not_grant_it_verification(self):
+        self.client.force_login(self.admin_user)
+        response = self.client.post(reverse(
+            "results:verify_result_entry", args=[self.math_entry.pk]
+        ))
+        self.assertEqual(response.status_code, 403)
+        self.math_entry.refresh_from_db()
+        self.assertIsNone(self.math_entry.verified_at)
+
     def test_it_staff_can_verify_any_offered_subject(self):
         self.client.force_login(self.it_user)
         response = self.client.post(reverse(
