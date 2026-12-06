@@ -79,6 +79,13 @@
       </tbody>
     </table>
   </div>
+  {% if entries_page.has_other_pages %}
+  <nav class="staff-pagination no-print" aria-label="Verification pages" style="margin-top:1rem;">
+    {% if entries_page.has_previous %}<a href="?{% if request.GET %}{{ request.GET.urlencode }}&amp;{% endif %}page={{ entries_page.previous_page_number }}">Previous</a>{% endif %}
+    <span>Page {{ entries_page.number }} of {{ entries_page.paginator.num_pages }}</span>
+    {% if entries_page.has_next %}<a href="?{% if request.GET %}{{ request.GET.urlencode }}&amp;{% endif %}page={{ entries_page.next_page_number }}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
   {% else %}
     <p>No academic terms have been configured yet.</p>
   {% endif %}
