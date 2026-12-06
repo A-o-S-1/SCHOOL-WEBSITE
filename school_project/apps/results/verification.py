@@ -6,6 +6,7 @@ session-specific classroom. IT staff may verify any entered subject score.
 from functools import wraps
 
 from django.contrib import messages
+from django.core.paginator import Paginator
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
@@ -128,10 +129,12 @@ def verification_dashboard(request):
                     student__enrollments__classroom_id=classroom_id,
                 )
             entries = entries.filter(allowed_scope)
+    entries_page = Paginator(entries, 100).get_page(request.GET.get("page"))
     return render(request, "results/staff/verification_dashboard.html", {
         "terms": terms,
         "selected_term": selected_term,
-        "entries": entries,
+        "entries": entries_page,
+        "entries_page": entries_page,
         "is_it_staff": is_it_staff,
         "classrooms": classrooms,
         "subjects": subjects,
