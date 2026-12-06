@@ -3,7 +3,8 @@
 {% block content %}
 <section class="container" style="padding:2.5rem 1rem;">
   <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem;align-items:center;">
-    <div><p class="eyebrow">Teacher Portal</p><h1>Welcome, {{ teacher.full_name }}</h1><p>Your active responsibilities for the current academic session.</p></div>
+    <div><p class="eyebrow">Teacher Portal</p><h1>Welcome, {{ teacher.full_name }}</h1>
+      <p><a class="btn btn--outline-dark" href="{% url 'results:verification_dashboard' %}">Verify subject scores</a></p><p>Your active responsibilities for the current academic session.</p></div>
     <div style="display:flex;gap:.75rem;flex-wrap:wrap;"><a class="btn btn--outline-dark" href="{% url 'staff:teacher_password_change' %}">Change password</a><form method="post" action="{% url 'results:staff_logout' %}">{% csrf_token %}<button class="btn btn--outline-dark" type="submit">Log out</button></form></div>
   </div>
   <section style="margin-top:2rem;"><h2>Subject assignments</h2>
