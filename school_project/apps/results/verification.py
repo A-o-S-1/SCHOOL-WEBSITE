@@ -7,7 +7,7 @@ from functools import wraps
 
 from django.contrib import messages
 from django.core.paginator import Paginator
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -46,7 +46,7 @@ def _verification_access(view_func):
     @wraps(view_func)
     def wrapped(request, *args, **kwargs):
         if not request.user.is_authenticated:
-            return redirect(f"{reverse('results:verification_login')}?next={request.get_full_path()}")
+            return redirect("results:verification_login")
         if not _is_it_staff(request.user) and _teacher_profile(request.user) is None:
             raise PermissionDenied
         return view_func(request, *args, **kwargs)
