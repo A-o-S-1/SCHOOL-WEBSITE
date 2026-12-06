@@ -20,6 +20,7 @@ from .models import (
     PsychomotorSkill,
     ResultEntry,
     ResultEntryAudit,
+    ResultEntryVerificationAudit,
     SessionResult,
     Student,
     StudentEnrollment,
@@ -393,7 +394,7 @@ class ResultEntryAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "subject", "term",
-        "ca_score", "exam_score", "total_display", "grade_display",
+        "ca_score", "exam_score", "total_display", "grade_display", "verified_by", "verified_at",
     )
     list_filter = ("term", "subject", TermEnrollmentClassFilter)
     search_fields = (
@@ -434,10 +435,11 @@ class ResultEntryAdmin(admin.ModelAdmin):
 
 @admin.register(TermResult)
 class TermResultAdmin(admin.ModelAdmin):
+    readonly_fields = ("approved_by", "approved_at")
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "term", "average",
-        "position_in_class", "is_published", "is_blocked", "print_link",
+        "position_in_class", "is_published", "approved_by", "approved_at", "is_blocked", "print_link",
     )
     list_filter = ("term", TermEnrollmentClassFilter, "is_published", "is_blocked")
     search_fields = (
@@ -635,6 +637,28 @@ class ResultEntryAuditAdmin(admin.ModelAdmin):
     list_filter = ("source", "action", "created_at")
     search_fields = ("actor__username", "result_entry__student__first_name", "result_entry__student__last_name", "result_entry__subject__name")
     readonly_fields = ("result_entry", "actor", "action", "source", "previous_ca_score", "previous_exam_score", "new_ca_score", "new_exam_score", "created_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ResultEntryVerificationAudit)
+class ResultEntryVerificationAuditAdmin(admin.ModelAdmin):
+    list_display = ("result_entry", "action", "actor", "created_at")
+    list_filter = ("action", "created_at")
+    search_fields = (
+        "actor__username",
+        "result_entry__student__first_name",
+        "result_entry__student__last_name",
+        "result_entry__subject__name",
+    )
+    readonly_fields = ("result_entry", "action", "actor", "created_at")
 
     def has_add_permission(self, request):
         return False
