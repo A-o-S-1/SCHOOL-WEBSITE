@@ -12,7 +12,7 @@ from django.views.generic import ListView
 
 from apps.results.models import (
     AcademicSession, EnrollmentSubjectOffering, ResultEntry, ResultEntryAudit,
-    StudentEnrollment, Term, TermResult,
+    ResultEntryVerificationAudit, StudentEnrollment, Term, TermResult,
 )
 from apps.results.services import recalculate_term_result_totals_bulk
 from .forms import AdminSelfAssignmentForm, ScoreInputForm, TeacherAuthenticationForm
@@ -244,7 +244,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             term=term, subject=assignment.subject, student_id__in=expected_ids
                         ).order_by("student_id")}
                         enrollment_by_student = {row.student_id: row for row in locked_enrollments}
-                        changed_entries, audit_events, new_entries, updated_entries = [], [], [], []
+                        changed_entries, audit_events, new_entries, updated_entries, invalidation_events = [], [], [], [], []
                         for form in formset.forms:
                             data = form.cleaned_data
                             ca, exam = data["ca_score"], data["exam_score"]
@@ -263,6 +263,12 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                                 previous_ca, previous_exam = entry.ca_score, entry.exam_score
                                 if previous_ca == ca and previous_exam == exam:
                                     continue
+                                if entry.verified_by_id:
+                                    invalidation_events.append(ResultEntryVerificationAudit(
+                                        result_entry=entry, actor=request.user, action="invalidated",
+                                    ))
+                                    entry.verified_by = None
+                                    entry.verified_at = None
                                 entry.ca_score, entry.exam_score = ca, exam
                                 updated_entries.append(entry)
                                 action = "updated"
@@ -278,7 +284,13 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             ResultEntry.objects.bulk_create(new_entries, batch_size=500)
                         if updated_entries:
                             ResultEntry.objects.bulk_update(
-                                updated_entries, ["ca_score", "exam_score"], batch_size=500
+                                updated_entries,
+                                ["ca_score", "exam_score", "verified_by", "verified_at"],
+                                batch_size=500,
+                            )
+                        if invalidation_events:
+                            ResultEntryVerificationAudit.objects.bulk_create(
+                                invalidation_events, batch_size=500
                             )
                         if audit_events:
                             ResultEntryAudit.objects.bulk_create(audit_events, batch_size=500)
