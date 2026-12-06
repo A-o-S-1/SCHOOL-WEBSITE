@@ -536,6 +536,46 @@ def eligible_result_entries(student, term):
     return entries.filter(subject_id__in=offered_subject_ids)
 
 
+def result_verification_readiness(student, term):
+    """Return whether every subject offered to this session enrolment is verified."""
+    enrollment = StudentEnrollment.objects.filter(
+        student=student,
+        academic_session=term.session,
+    ).first()
+    if enrollment is None:
+        return False, ["No enrolment exists for this student in the selected session."]
+
+    offered_ids = list(EnrollmentSubjectOffering.objects.filter(
+        enrollment=enrollment,
+        status="offered",
+    ).values_list("subject_id", flat=True))
+    if offered_ids:
+        entries = ResultEntry.objects.filter(
+            student=student,
+            term=term,
+            subject_id__in=offered_ids,
+        )
+        verified_ids = set(entries.filter(
+            verified_by__isnull=False,
+            verified_at__isnull=False,
+        ).values_list("subject_id", flat=True))
+        missing_ids = set(offered_ids) - verified_ids
+        if missing_ids:
+            from apps.academics.models import Subject
+            missing = list(Subject.objects.filter(pk__in=missing_ids).order_by("name").values_list("name", flat=True))
+            return False, missing
+        return True, []
+
+    # Legacy enrolments without frozen offering rows: every recorded subject
+    # score must be verified, and at least one score must exist.
+    entries = ResultEntry.objects.filter(student=student, term=term)
+    if not entries.exists():
+        return False, ["No subject scores have been entered."]
+    if entries.filter(verified_by__isnull=True).exists() or entries.filter(verified_at__isnull=True).exists():
+        return False, ["One or more entered subject scores remain unverified."]
+    return True, []
+
+
 def recalculate_term_result_totals(student, term):
     """Recompute one student's term summary with a single score query."""
     from django.db.models import Sum, Count
