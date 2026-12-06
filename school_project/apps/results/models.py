@@ -616,6 +616,11 @@ class ResultEntry(models.Model):
         if self.exam_score is not None and self.exam_score > 70:
             raise ValidationError({"exam_score": "Exam score cannot exceed 70."})
 
+        if bool(self.verified_by_id) != bool(self.verified_at):
+            raise ValidationError(
+                "A verified score must record both the verifying staff member and timestamp."
+            )
+
         if self.pk and not self._state.adding:
             original = type(self)._base_manager.using(self._state.db or "default").filter(
                 pk=self.pk
