@@ -16,6 +16,7 @@
             <p>Find student records and prepare official result sheets.</p>
         </div>
         <div class="staff-dashboard-actions">
+            <a href="{% url 'results:verification_dashboard' %}" class="btn btn--outline">Verify subject scores</a>
             <a href="{% url 'admin:index' %}" class="btn btn--outline">Admin Panel</a>
             <form method="post" action="{% url 'results:staff_logout' %}">
                 {% csrf_token %}
