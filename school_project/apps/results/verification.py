@@ -91,7 +91,11 @@ def verification_dashboard(request):
     entries = ResultEntry.objects.none()
     classrooms = []
     subjects = []
+    published_student_ids = set()
     if selected_term:
+        published_student_ids = set(TermResult.objects.filter(
+            term=selected_term, is_published=True
+        ).values_list("student_id", flat=True))
         entries = ResultEntry.objects.filter(term=selected_term).select_related(
             "student", "subject", "verified_by"
         ).order_by("student__last_name", "student__first_name", "subject__name")
@@ -137,6 +141,7 @@ def verification_dashboard(request):
         "is_it_staff": is_it_staff,
         "classrooms": classrooms,
         "subjects": subjects,
+        "published_student_ids": published_student_ids,
         "selected_classroom": request.GET.get("classroom", ""),
         "selected_subject": request.GET.get("subject", ""),
     })
