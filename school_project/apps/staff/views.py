@@ -144,11 +144,15 @@ def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=Fals
 
 def _score_roster(assignment, term):
     """Only active enrolments with an explicit Offered row enter the score grid."""
+    enrollment_filters = {
+        "academic_session": assignment.academic_session,
+        "classroom": assignment.classroom,
+        "status__in": (["active"] if assignment.academic_session.is_current else ["active", "completed"]),
+    }
+    if assignment.academic_session.is_current:
+        enrollment_filters["student__is_active"] = True
     enrollments = StudentEnrollment.objects.filter(
-        academic_session=assignment.academic_session,
-        classroom=assignment.classroom,
-        status__in=(["active"] if assignment.academic_session.is_current else ["active", "completed"]),
-        student__is_active=True,
+        **enrollment_filters
     ).select_related("student").order_by("student__last_name", "student__first_name")
     offered_ids = EnrollmentSubjectOffering.objects.filter(
         enrollment__in=enrollments,
@@ -209,11 +213,16 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             request, assignment_kind, assignment_id, lock=True
                         )
                         # Lock the exact session enrolments before revalidating the roster.
+                        locked_enrollment_filters = {
+                            "academic_session": assignment.academic_session,
+                            "classroom": assignment.classroom,
+                            "student_id__in": expected_ids,
+                            "status__in": (["active"] if assignment.academic_session.is_current else ["active", "completed"]),
+                        }
+                        if assignment.academic_session.is_current:
+                            locked_enrollment_filters["student__is_active"] = True
                         locked_enrollments = list(StudentEnrollment.objects.select_for_update().filter(
-                            academic_session=assignment.academic_session,
-                            classroom=assignment.classroom,
-                            student_id__in=expected_ids,
-                            status__in=(["active"] if assignment.academic_session.is_current else ["active", "completed"]),
+                            **locked_enrollment_filters
                         ).select_related("student").order_by("student_id"))
                         current_roster, _ = _score_roster(assignment, term)
                         current_ids = {row.student_id for row in current_roster}
@@ -328,9 +337,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
         "formset": formset,
         "published_count": published_count,
         "excluded_count": StudentEnrollment.objects.filter(
-            academic_session=assignment.academic_session,
-            classroom=assignment.classroom,
-            status__in=(["active"] if assignment.academic_session.is_current else ["active", "completed"]), student__is_active=True,
+            **enrollment_filters
         ).count() - len(roster) - published_count,
         "is_admin_entry": assignment_kind == "admin",
     })
