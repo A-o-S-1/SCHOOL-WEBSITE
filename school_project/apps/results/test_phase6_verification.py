@@ -164,6 +164,45 @@ class Phase6VerificationTests(TestCase):
             result_entry=self.math_entry, actor=self.teacher_user, action="invalidated"
         ).exists())
 
+    def test_historical_score_entry_uses_session_enrollment_not_current_class(self):
+        historic_session = AcademicSession.objects.create(
+            label="2025/2026",
+            start_date=datetime.date(2025, 9, 1),
+            end_date=datetime.date(2026, 7, 31),
+        )
+        historic_term = Term.objects.create(session=historic_session, name="second")
+        historic_class = ClassRoom.objects.create(
+            name="JSS1B-P6-HIST", level="jss1", arm="B"
+        )
+        historic_enrollment = StudentEnrollment.objects.create(
+            student=self.student,
+            academic_session=historic_session,
+            classroom=historic_class,
+            admission_number="HIST-001",
+            sequence=1,
+            status="completed",
+        )
+        EnrollmentSubjectOffering.objects.create(
+            enrollment=historic_enrollment, subject=self.math, status="offered"
+        )
+        assignment = TeachingAssignment.objects.create(
+            teacher=self.teacher,
+            academic_session=historic_session,
+            classroom=historic_class,
+            subject=self.math,
+        )
+        self.student.is_active = False
+        self.student.save(update_fields=["is_active"])
+
+        self.client.force_login(self.teacher_user)
+        response = self.client.get(
+            reverse("staff:teacher_score_entry", args=[assignment.pk]),
+            {"term_id": historic_term.pk},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "HIST-001")
+        self.assertContains(response, historic_class.name)
+
     def test_admin_publication_requires_every_offered_subject_verified(self):
         ready, missing = services.result_verification_readiness(self.student, self.term)
         self.assertFalse(ready)
