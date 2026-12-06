@@ -30,7 +30,10 @@ def _is_it_staff(user):
     return bool(
         user.is_authenticated
         and user.is_active
-        and (user.is_superuser or user.has_perm(IT_STAFF_PERMISSION))
+        and (
+            user.groups.filter(name="IT Staff").exists()
+            or (not user.is_superuser and user.has_perm(IT_STAFF_PERMISSION))
+        )
     )
 
 
