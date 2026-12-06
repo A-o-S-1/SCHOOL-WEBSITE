@@ -66,8 +66,9 @@ def install_guards(apps, schema_editor):
             FOR EACH ROW EXECUTE FUNCTION results_reject_verification_audit_mutation()""",
             """CREATE OR REPLACE FUNCTION results_require_verified_subjects_before_publish()
             RETURNS trigger AS $$
-            DECLARE session_id bigint;
-            DECLARE has_offerings boolean;
+            DECLARE
+                session_id bigint;
+                has_offerings boolean;
             BEGIN
                 IF NEW.is_published AND NOT OLD.is_published THEN
                     IF NEW.is_incomplete THEN
