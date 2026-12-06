@@ -16,6 +16,12 @@ def install_guards(apps, schema_editor):
             WHEN NEW.is_published = 1 AND OLD.is_published = 0 AND (
                 NEW.approved_by_id IS NULL OR NEW.approved_at IS NULL OR
                 NEW.is_incomplete = 1 OR
+                NOT EXISTS (
+                    SELECT 1 FROM results_studentenrollment e
+                    JOIN results_term t ON t.id = NEW.term_id
+                    WHERE e.student_id = NEW.student_id
+                      AND e.academic_session_id = t.session_id
+                ) OR
                 EXISTS (
                     SELECT 1 FROM results_enrollmentsubjectoffering o
                     JOIN results_studentenrollment e ON e.id = o.enrollment_id
@@ -69,6 +75,7 @@ def install_guards(apps, schema_editor):
             RETURNS trigger AS $$
             DECLARE
                 session_id bigint;
+                has_enrollment boolean;
                 has_offerings boolean;
             BEGIN
                 IF NEW.is_published AND NOT OLD.is_published THEN
@@ -82,6 +89,15 @@ def install_guards(apps, schema_editor):
                     END IF;
                     SELECT t.session_id INTO session_id
                     FROM results_term t WHERE t.id = NEW.term_id;
+                    SELECT EXISTS (
+                        SELECT 1 FROM results_studentenrollment e
+                        WHERE e.student_id = NEW.student_id
+                          AND e.academic_session_id = session_id
+                    ) INTO has_enrollment;
+                    IF NOT has_enrollment THEN
+                        RAISE EXCEPTION 'Cannot publish without a session-specific student enrolment'
+                        USING ERRCODE = '23514';
+                    END IF;
                     SELECT EXISTS (
                         SELECT 1 FROM results_studentenrollment e
                         JOIN results_enrollmentsubjectoffering o ON o.enrollment_id = e.id
