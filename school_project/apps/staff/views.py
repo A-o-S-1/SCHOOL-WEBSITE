@@ -149,7 +149,7 @@ def _score_roster(assignment, term):
     enrollments = StudentEnrollment.objects.filter(
         academic_session=assignment.academic_session,
         classroom=assignment.classroom,
-        status="active",
+        status__in=(["active"] if assignment.academic_session.is_current else ["active", "completed"]),
         student__is_active=True,
     ).select_related("student").order_by("student__last_name", "student__first_name")
     offered_ids = EnrollmentSubjectOffering.objects.filter(
@@ -215,7 +215,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             academic_session=assignment.academic_session,
                             classroom=assignment.classroom,
                             student_id__in=expected_ids,
-                            status="active",
+                            status__in=(["active"] if assignment.academic_session.is_current else ["active", "completed"]),
                         ).select_related("student").order_by("student_id"))
                         current_roster, _ = _score_roster(assignment, term)
                         current_ids = {row.student_id for row in current_roster}
@@ -320,7 +320,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
         "excluded_count": StudentEnrollment.objects.filter(
             academic_session=assignment.academic_session,
             classroom=assignment.classroom,
-            status="active", student__is_active=True,
+            status__in=(["active"] if assignment.academic_session.is_current else ["active", "completed"]), student__is_active=True,
         ).count() - len(roster) - published_count,
         "is_admin_entry": assignment_kind == "admin",
     })
