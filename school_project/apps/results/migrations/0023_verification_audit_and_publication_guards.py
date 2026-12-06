@@ -44,6 +44,7 @@ def install_guards(apps, schema_editor):
                         JOIN results_term t ON t.id = NEW.term_id
                         WHERE e.student_id = NEW.student_id
                           AND e.academic_session_id = t.session_id
+                          AND o.status = 'offered'
                     )
                     AND (
                         NOT EXISTS (
@@ -103,6 +104,7 @@ def install_guards(apps, schema_editor):
                         JOIN results_enrollmentsubjectoffering o ON o.enrollment_id = e.id
                         WHERE e.student_id = NEW.student_id
                           AND e.academic_session_id = session_id
+                          AND o.status = 'offered'
                     ) INTO has_offerings;
                     IF has_offerings THEN
                         IF EXISTS (
