@@ -143,7 +143,7 @@ def _resolve_score_assignment(request, assignment_kind, assignment_id, lock=Fals
 
 
 def _score_roster(assignment, term):
-    """Only active enrolments with an explicit Offered row enter the score grid."""
+    """Use active current-session or active/completed historical enrolments with Offered rows."""
     enrollment_filters = {
         "academic_session": assignment.academic_session,
         "classroom": assignment.classroom,
