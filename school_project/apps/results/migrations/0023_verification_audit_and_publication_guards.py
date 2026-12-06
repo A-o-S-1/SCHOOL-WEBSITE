@@ -11,46 +11,6 @@ def install_guards(apps, schema_editor):
             """CREATE TRIGGER IF NOT EXISTS results_verificationaudit_no_delete
             BEFORE DELETE ON results_resultentryverificationaudit
             BEGIN SELECT RAISE(ABORT, 'Result verification audit records are append-only'); END""",
-            """CREATE TRIGGER IF NOT EXISTS results_termresult_verified_publish_insert
-            BEFORE INSERT ON results_termresult
-            WHEN NEW.is_published = 1 AND (
-                NEW.is_incomplete = 1 OR
-                EXISTS (
-                    SELECT 1 FROM results_enrollmentsubjectoffering o
-                    JOIN results_studentenrollment e ON e.id = o.enrollment_id
-                    JOIN results_term t ON t.id = NEW.term_id
-                    WHERE e.student_id = NEW.student_id
-                      AND e.academic_session_id = t.session_id
-                      AND o.status = 'offered'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM results_resultentry r
-                          WHERE r.student_id = NEW.student_id
-                            AND r.term_id = NEW.term_id
-                            AND r.subject_id = o.subject_id
-                            AND r.verified_by_id IS NOT NULL
-                            AND r.verified_at IS NOT NULL
-                      )
-                ) OR (
-                    NOT EXISTS (
-                        SELECT 1 FROM results_enrollmentsubjectoffering o
-                        JOIN results_studentenrollment e ON e.id = o.enrollment_id
-                        JOIN results_term t ON t.id = NEW.term_id
-                        WHERE e.student_id = NEW.student_id
-                          AND e.academic_session_id = t.session_id
-                    )
-                    AND (
-                        NOT EXISTS (
-                            SELECT 1 FROM results_resultentry r
-                            WHERE r.student_id = NEW.student_id AND r.term_id = NEW.term_id
-                        ) OR EXISTS (
-                            SELECT 1 FROM results_resultentry r
-                            WHERE r.student_id = NEW.student_id AND r.term_id = NEW.term_id
-                              AND (r.verified_by_id IS NULL OR r.verified_at IS NULL)
-                        )
-                    )
-                )
-            )
-            BEGIN SELECT RAISE(ABORT, 'Cannot publish until every offered subject score is verified'); END""",
             """CREATE TRIGGER IF NOT EXISTS results_termresult_verified_publish_update
             BEFORE UPDATE OF is_published ON results_termresult
             WHEN NEW.is_published = 1 AND OLD.is_published = 0 AND (
@@ -109,7 +69,7 @@ def install_guards(apps, schema_editor):
             DECLARE session_id bigint;
             DECLARE has_offerings boolean;
             BEGIN
-                IF NEW.is_published AND (TG_OP = 'INSERT' OR NOT OLD.is_published) THEN
+                IF NEW.is_published AND NOT OLD.is_published THEN
                     IF NEW.is_incomplete THEN
                         RAISE EXCEPTION 'Cannot publish an incomplete result'
                         USING ERRCODE = '23514';
@@ -159,7 +119,7 @@ def install_guards(apps, schema_editor):
             END;
             $$ LANGUAGE plpgsql""",
             """CREATE TRIGGER results_termresult_verified_publish_guard
-            BEFORE INSERT OR UPDATE OF is_published ON results_termresult
+            BEFORE UPDATE OF is_published ON results_termresult
             FOR EACH ROW EXECUTE FUNCTION results_require_verified_subjects_before_publish()""",
         ]
     else:
@@ -175,7 +135,6 @@ def remove_guards(apps, schema_editor):
         statements = [
             "DROP TRIGGER IF EXISTS results_verificationaudit_no_update",
             "DROP TRIGGER IF EXISTS results_verificationaudit_no_delete",
-            "DROP TRIGGER IF EXISTS results_termresult_verified_publish_insert",
             "DROP TRIGGER IF EXISTS results_termresult_verified_publish_update",
         ]
     elif connection.vendor == "postgresql":
