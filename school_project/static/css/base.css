@@ -130,10 +130,40 @@ button:focus-visible {
     text-decoration: none;
     padding: 0.25rem 0;
 }
-.brand__mark { display: flex; align-items: center; flex: 0 0 auto; }
-.brand__mark img { display: block; width: 76px; height: 76px; object-fit: contain; }
-@media (max-width: 700px) {
-    .brand__mark img { width: 64px; height: 64px; }
+/* School emblem: improved size and alignment */
+.brand__mark {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 90px;
+    width: 90px;
+    height: 90px;
+    margin-right: 12px;
+    overflow: visible;
+}
+
+.brand__mark img {
+    display: block;
+    width: 90px;
+    height: 90px;
+    max-width: none;
+    object-fit: contain;
+    object-position: center;
+    flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+    .brand__mark {
+        flex-basis: 68px;
+        width: 68px;
+        height: 68px;
+        margin-right: 8px;
+    }
+
+    .brand__mark img {
+        width: 68px;
+        height: 68px;
+    }
 }
 .site-footer__crest { margin-bottom: 0.75rem; }
 
