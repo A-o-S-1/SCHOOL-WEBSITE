@@ -1067,3 +1067,23 @@ input[name="website"] {
 .score-total--orange { background: #C65D21; color: #FFFFFF; border-color: #A94714; }
 .score-total--yellow { background: #FEF3C7; color: #854D0E; border-color: #FDE047; }
 .score-total--green { background: #DCFCE7; color: #166534; border-color: #86EFAC; }
+
+
+/* Phase 7 — official stamp on printable result sheets. */
+.result-sheet__official-stamp {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    margin: 1.25rem 0 0;
+    min-height: 90px;
+}
+.result-sheet__official-stamp img {
+    display: block;
+    width: 112px;
+    max-width: 24%;
+    height: auto;
+    object-fit: contain;
+}
+@media print {
+    .result-sheet__official-stamp { break-inside: avoid; }
+}

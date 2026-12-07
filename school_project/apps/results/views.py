@@ -1118,6 +1118,7 @@ class MasterSheetView(View):
 
     def get(self, request):
         from .models import AcademicSession, SessionResult
+        from apps.staff.models import ClassTeacherAssignment
 
         result_type = request.GET.get("result_type", "term")
         classroom_id = request.GET.get("classroom")
@@ -1159,6 +1160,9 @@ class MasterSheetView(View):
                 "result_type": "session_cumulative",
                 "session": session,
                 "classroom": classroom,
+                "class_teacher": ClassTeacherAssignment.objects.filter(
+                    academic_session=session, classroom=classroom, is_active=True
+                ).select_related("teacher").first(),
                 "students": students,
                 "enrollments_by_student": enrollments_by_student,
                 "session_results_by_student": session_results_by_student,
@@ -1215,6 +1219,9 @@ class MasterSheetView(View):
                 "result_type": "term",
                 "term": term,
                 "classroom": classroom,
+                "class_teacher": ClassTeacherAssignment.objects.filter(
+                    academic_session=term.session, classroom=classroom, is_active=True
+                ).select_related("teacher").first(),
                 "students": students,
                 "enrollments_by_student": enrollments_by_student,
                 "subjects": subjects,
@@ -1241,6 +1248,11 @@ class StaffResultPrintView(View):
         enrollment = StudentEnrollment.objects.filter(
             student=student, academic_session=term.session
         ).select_related("classroom").first()
+        from apps.staff.models import ClassTeacherAssignment
+        class_teacher_assignment = ClassTeacherAssignment.objects.filter(
+            academic_session=term.session, classroom=enrollment.classroom,
+            is_active=True,
+        ).select_related("teacher").first() if enrollment else None
         result_entries = services.eligible_result_entries(student, term).select_related("subject")
         psychomotor_ratings = PsychomotorRating.objects.filter(
             student=student, term=term
@@ -1252,6 +1264,7 @@ class StaffResultPrintView(View):
             "enrollment": enrollment,
             "result_entries": result_entries,
             "psychomotor_ratings": psychomotor_ratings,
+            "class_teacher": class_teacher_assignment.teacher if class_teacher_assignment else None,
         })
 
 
@@ -1303,6 +1316,12 @@ class StaffClassResultsPrintView(View):
         for rating in ratings:
             ratings_by_student.setdefault(rating.student_id, []).append(rating)
 
+        from apps.staff.models import ClassTeacherAssignment
+        class_teacher_assignment = ClassTeacherAssignment.objects.filter(
+            academic_session=term.session, classroom=classroom, is_active=True
+        ).select_related("teacher").first()
+        class_teacher = class_teacher_assignment.teacher if class_teacher_assignment else None
+
         sheets = []
         for student in students:
             term_result = term_results.get(student.id)
@@ -1314,6 +1333,7 @@ class StaffClassResultsPrintView(View):
                 "term_result": term_result,
                 "result_entries": entries_by_student.get(student.id, []),
                 "psychomotor_ratings": ratings_by_student.get(student.id, []),
+                "class_teacher": class_teacher,
             })
 
         return render(request, self.template_name, {

@@ -1,0 +1,49 @@
+PHASE 7 OVERLAY — Mater Domini School Website
+================================================
+
+BASE
+----
+This overlay was prepared against the supplied Phase 1–6 school_project.zip.
+It is NOT a full project archive and does not contain your database, environment
+files, media uploads, or unrelated project files.
+
+INSTALL
+-------
+1. Make a local backup/commit of your current working tree.
+2. Extract this ZIP directly into your existing local `school_project` folder.
+   Allow the folders/files to merge and replace the listed files.
+3. Keep the official stamp at: static/img/school-official-stamp.webp
+4. Run:
+     python manage.py check
+     python manage.py makemigrations --check --dry-run
+     python manage.py migrate
+     python manage.py test apps.staff.test_phase7_bulk_assignments
+     python manage.py test
+5. Do not deploy until your local validation succeeds.
+
+IMPLEMENTED
+-----------
+- Bulk teacher assignment page:
+  * one subject to multiple class arms, including different levels;
+  * all valid subjects offered in selected class arms to one teacher;
+  * admin/IT staff can select the teacher;
+  * a form teacher can assign themselves only within class(es) where they
+    hold an active class-teacher assignment for the selected session.
+- Atomic assignment writes; conflicting assignments to another teacher abort
+  the whole operation; existing assignments to the same teacher are retained.
+- Form/class teacher name on individual printable result sheets and class
+  broadsheet (term and cumulative).
+- Official school stamp on individual printable result sheets and broadsheets.
+- Principal name (ABANG LUCY A.) and a dedicated signature line on individual
+  result sheets, term broadsheets, and session-cumulative broadsheets.
+- Phase 7 bulk assignment regression tests.
+- Migration 0024 records the existing TermResult approval permission so the
+  model state and migration state remain aligned.
+
+IMPORTANT VALIDATION LIMIT
+--------------------------
+Python syntax compilation passed in the preparation environment. Django is not
+installed in that environment and package installation was unavailable, so
+Django system checks, migrations checks, and the test suite could not be run
+here. Run the commands above in your activated project virtual environment
+before committing/deploying. No production database or live website was changed.

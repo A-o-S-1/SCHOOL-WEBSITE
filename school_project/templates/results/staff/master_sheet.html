@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% load result_extras %}
+{% load result_extras static %}
 
 {% block title %}Class Master Sheet — Staff Tools{% endblock %}
 
@@ -95,6 +95,8 @@
 
         {% if result_type == "session_cumulative" %}
             <h2>{{ classroom.name }} — {{ session.label }} (Cumulative Annual Broadsheet)</h2>
+            <p><strong>Form/Class Teacher:</strong> {% if class_teacher %}{{ class_teacher.teacher.full_name }}{% else %}—{% endif %}</p>
+
             {% if session_results_by_student %}
             <div class="master-sheet-scroll">
                 <table class="master-sheet-table">
@@ -133,8 +135,18 @@
             {% else %}
             <p class="empty-state">No cumulative results found for this class in {{ session.label }}.</p>
             {% endif %}
+            <div class="broadsheet-approval-footer" style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-top:24px;page-break-inside:avoid;">
+                <img src="{% static 'img/school-official-stamp.webp' %}" alt="Official school stamp" style="width:110px;height:auto;object-fit:contain;">
+                <div style="width:240px;max-width:48%;text-align:center;">
+                    <div style="height:42px;border-bottom:1px solid #222;"></div>
+                    <p style="margin:6px 0 0;"><strong>ABANG LUCY A.</strong></p>
+                    <p style="margin:0;font-size:0.9em;">Principal's Signature</p>
+                </div>
+            </div>
         {% else %}
             <h2>{{ classroom.name }} — {{ term }}</h2>
+            <p><strong>Form/Class Teacher:</strong> {% if class_teacher %}{{ class_teacher.teacher.full_name }}{% else %}—{% endif %}</p>
+
             {% if subjects %}
             <div class="master-sheet-scroll">
                 <table class="master-sheet-table">
@@ -175,6 +187,14 @@
             {% else %}
             <p class="empty-state">No subjects found for this class and term.</p>
             {% endif %}
+            <div class="broadsheet-approval-footer" style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-top:24px;page-break-inside:avoid;">
+                <img src="{% static 'img/school-official-stamp.webp' %}" alt="Official school stamp" style="width:110px;height:auto;object-fit:contain;">
+                <div style="width:240px;max-width:48%;text-align:center;">
+                    <div style="height:42px;border-bottom:1px solid #222;"></div>
+                    <p style="margin:6px 0 0;"><strong>ABANG LUCY A.</strong></p>
+                    <p style="margin:0;font-size:0.9em;">Principal's Signature</p>
+                </div>
+            </div>
         {% endif %}
         {% else %}
             <p class="empty-state">No students found in this class.</p>

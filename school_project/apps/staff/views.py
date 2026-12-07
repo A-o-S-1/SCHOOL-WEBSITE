@@ -15,7 +15,7 @@ from apps.results.models import (
     ResultEntryVerificationAudit, StudentEnrollment, Term, TermResult,
 )
 from apps.results.services import recalculate_term_result_totals_bulk
-from .forms import AdminSelfAssignmentForm, ScoreInputForm, TeacherAuthenticationForm
+from .forms import AdminSelfAssignmentForm, BulkTeachingAssignmentForm, ScoreInputForm, TeacherAuthenticationForm
 from .models import (
     AdminScoreAssignment, ClassTeacherAssignment, StaffMember, TeachingAssignment,
 )
@@ -393,3 +393,110 @@ def admin_score_assignments(request):
 @login_required(login_url="admin:login")
 def admin_score_entry(request, assignment_id):
     return _score_entry_page(request, "admin", assignment_id)
+
+
+@login_required
+def bulk_teaching_assignments(request):
+    """Authorized bulk assignment UI; teachers are limited to their own class-teacher scope."""
+    from django.core.exceptions import ValidationError
+    from apps.academics.models import Subject
+    from apps.results.models import AcademicSession, ClassRoom
+    from .models import TeachingAssignment
+
+    user = request.user
+    profile = None
+    is_manager = bool(
+        user.is_active and (
+            user.is_superuser or user.is_staff
+            or user.has_perm("results.access_student_results")
+        )
+    )
+    if not is_manager:
+        profile = _teacher_profile(request)
+        allowed_class_ids = set(ClassTeacherAssignment.objects.filter(
+            teacher=profile, is_active=True
+        ).values_list("classroom_id", flat=True))
+        if not allowed_class_ids:
+            raise PermissionDenied
+    else:
+        allowed_class_ids = None
+
+    if request.method == "POST":
+        form = BulkTeachingAssignmentForm(request.POST, teacher_profile=profile)
+        if form.is_valid():
+            teacher = form.cleaned_data["teacher"]
+            session = form.cleaned_data["academic_session"]
+            classrooms = list(form.cleaned_data["classrooms"])
+            if allowed_class_ids is not None:
+                session_class_ids = set(ClassTeacherAssignment.objects.filter(
+                    teacher=profile, academic_session=session, is_active=True,
+                    classroom_id__in=[c.pk for c in classrooms],
+                ).values_list("classroom_id", flat=True))
+                if session_class_ids != {c.pk for c in classrooms}:
+                    raise PermissionDenied
+            subjects_by_class = {}
+            try:
+                for classroom in classrooms:
+                    if form.cleaned_data["mode"] == "subject":
+                        candidates = [form.cleaned_data["subject"]]
+                    else:
+                        candidates = Subject.objects.filter(level=classroom.subject_level).order_by("name")
+                    valid = []
+                    for subject in candidates:
+                        probe = TeachingAssignment(
+                            teacher=teacher, academic_session=session,
+                            classroom=classroom, subject=subject,
+                        )
+                        try:
+                            probe.full_clean(validate_constraints=False)
+                        except ValidationError:
+                            if form.cleaned_data["mode"] == "subject":
+                                raise
+                            continue
+                        valid.append(subject)
+                    if not valid:
+                        raise ValidationError(f"No valid offered subjects were found for {classroom.name}.")
+                    subjects_by_class[classroom.pk] = valid
+
+                created = 0
+                unchanged = 0
+                with transaction.atomic():
+                    for classroom in classrooms:
+                        for subject in subjects_by_class[classroom.pk]:
+                            current = TeachingAssignment.objects.select_for_update().filter(
+                                academic_session=session, classroom=classroom,
+                                subject=subject, is_active=True,
+                            ).first()
+                            if current:
+                                if current.teacher_id != teacher.pk:
+                                    raise ValidationError(
+                                        f"{classroom.name} — {subject.name} is already assigned to "
+                                        f"{current.teacher.full_name}. No assignments were changed."
+                                    )
+                                unchanged += 1
+                                continue
+                            TeachingAssignment.objects.create(
+                                teacher=teacher, academic_session=session,
+                                classroom=classroom, subject=subject, is_active=True,
+                            )
+                            created += 1
+                messages.success(
+                    request,
+                    f"Bulk assignment complete: {created} created; {unchanged} already assigned to this teacher."
+                )
+                return redirect("staff:bulk_teaching_assignments")
+            except (ValidationError, IntegrityError) as exc:
+                message = "; ".join(exc.messages) if isinstance(exc, ValidationError) else (
+                    "An assignment conflict occurred. No partial assignments were saved."
+                )
+                form.add_error(None, message)
+    else:
+        form = BulkTeachingAssignmentForm(teacher_profile=profile)
+
+    if allowed_class_ids is not None:
+        form.fields["classrooms"].queryset = ClassRoom.objects.filter(
+            pk__in=allowed_class_ids
+        ).order_by("order", "name")
+    return render(request, "staff/bulk_teaching_assignments.html", {
+        "form": form, "is_manager": is_manager,
+    })

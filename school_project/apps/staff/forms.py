@@ -76,3 +76,52 @@ class ScoreInputForm(forms.Form):
         if (ca is None) != (exam is None):
             raise ValidationError("Enter both CA and Exam scores, or leave both blank to save this student later.")
         return cleaned
+
+
+class BulkTeachingAssignmentForm(forms.Form):
+    """Create one-subject/many-class or all-subjects/many-class-arm assignments."""
+    MODE_CHOICES = (
+        ("subject", "One subject across selected classes"),
+        ("all_subjects", "All offered subjects across selected classes"),
+    )
+    mode = forms.ChoiceField(choices=MODE_CHOICES)
+    teacher = forms.ModelChoiceField(queryset=StaffMember.objects.filter(category="teaching").order_by("full_name"))
+    academic_session = forms.ModelChoiceField(queryset=AcademicSession.objects.all().order_by("-start_date"))
+    classrooms = forms.ModelMultipleChoiceField(
+        queryset=ClassRoom.objects.all().order_by("order", "name"),
+        widget=forms.SelectMultiple(attrs={"size": "8"}),
+        help_text="Select one or more class arms. Different levels may be selected together.",
+    )
+    subject = forms.ModelChoiceField(
+        queryset=Subject.objects.all().order_by("name"),
+        required=False,
+        help_text="Required only for the one-subject option.",
+    )
+
+    def __init__(self, *args, teacher_profile=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.teacher_profile = teacher_profile
+        if teacher_profile is not None:
+            self.fields["teacher"].queryset = StaffMember.objects.filter(pk=teacher_profile.pk)
+            self.fields["teacher"].initial = teacher_profile.pk
+
+    def clean(self):
+        cleaned = super().clean()
+        mode = cleaned.get("mode")
+        subject = cleaned.get("subject")
+        classrooms = cleaned.get("classrooms")
+        if mode == "subject" and not subject:
+            self.add_error("subject", "Choose a subject for this assignment.")
+        if mode == "all_subjects" and subject:
+            cleaned["subject"] = None
+        if classrooms and subject:
+            for classroom in classrooms:
+                try:
+                    from apps.results.services import phase2_subject_names_for_classroom
+                    allowed = phase2_subject_names_for_classroom(classroom)
+                except ValidationError as exc:
+                    self.add_error("classrooms", str(exc))
+                    continue
+                if subject.name not in allowed or subject.level != classroom.subject_level:
+                    self.add_error("subject", f"{subject.name} is not offered in {classroom.name}.")
+        return cleaned

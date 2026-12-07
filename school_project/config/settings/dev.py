@@ -12,6 +12,15 @@ SECRET_KEY = "django-insecure-dev-only-key-do-not-use-in-production"
 
 DEBUG = True
 
+# Use ordinary static storage locally and during tests.
+# Production continues to use the manifest-based storage in base.py.
+STORAGES = {
+    **STORAGES,
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+}
+
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
 
 # SQLite keeps local setup to zero external services.

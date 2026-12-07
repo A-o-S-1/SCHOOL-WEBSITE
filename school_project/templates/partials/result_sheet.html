@@ -97,10 +97,21 @@
             {% endif %}
 
             <div class="result-remarks">
+                <p><strong>Form/Class Teacher:</strong> {% if class_teacher %}{{ class_teacher.full_name }}{% else %}—{% endif %}</p>
                 <p><strong>Class Teacher's Remark:</strong> {{ term_result.class_teacher_remark|default:"—" }}</p>
                 <p><strong>Administrator's Remark:</strong> {{ term_result.administrator_remark|default:"—" }}</p>
                 {% if term_result.term.next_term_fees %}
                 <p><strong>Next Term Fees:</strong> ₦{{ term_result.term.next_term_fees }}</p>
                 {% endif %}
+            </div>
+            <div class="result-sheet__approval-footer" style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-top:28px;page-break-inside:avoid;">
+                <div class="result-sheet__official-stamp" style="flex:0 0 auto;">
+                    <img src="{% static 'img/school-official-stamp.webp' %}" alt="Official school stamp" style="width:112px;height:auto;object-fit:contain;">
+                </div>
+                <div class="principal-signature" style="width:240px;max-width:48%;text-align:center;">
+                    <div style="height:42px;border-bottom:1px solid #222;"></div>
+                    <p style="margin:6px 0 0;"><strong>ABANG LUCY A.</strong></p>
+                    <p style="margin:0;font-size:0.9em;">Principal's Signature</p>
+                </div>
             </div>
         </div>
