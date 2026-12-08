@@ -1156,7 +1156,7 @@ input[name="website"] {
     .result-remarks p { font-size:0.6rem; margin:0.1rem 0; }
     .result-teacher-phone span { width:145px; }
     .result-sheet__approval-footer { margin-top:0.35rem !important; gap:0.5rem !important; }
-    .result-sheet__official-stamp img { width:72px !important; }
+    .result-sheet__official-stamp img { width:132px !important; max-width:32% !important; }
     .principal-signature { width:175px !important; }
     .principal-signature > div { height:25px !important; }
     .printable-student-sheet { break-after:page; page-break-after:always; }

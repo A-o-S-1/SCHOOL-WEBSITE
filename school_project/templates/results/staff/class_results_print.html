@@ -35,7 +35,7 @@
     <div class="container">
         {% for sheet in sheets %}
         <div class="printable-student-sheet">
-            {% with term_result=sheet.term_result student=sheet.student enrollment=sheet.enrollment result_entries=sheet.result_entries psychomotor_ratings=sheet.psychomotor_ratings class_teacher=sheet.class_teacher %}
+            {% with term_result=sheet.term_result student=sheet.student enrollment=sheet.enrollment result_entries=sheet.result_entries psychomotor_ratings=sheet.psychomotor_ratings class_teacher=sheet.class_teacher psychomotor_print_skills=sheet.psychomotor_print_skills behavioural_print_items=sheet.behavioural_print_items %}
             {% include "partials/result_sheet.html" %}
             {% endwith %}
         </div>
