@@ -676,6 +676,10 @@ class ResultEntry(models.Model):
 
     @property
     def grade_band(self):
+        # Bulk print views may attach the already-loaded grading band to avoid
+        # one database query per score row while rendering an entire class.
+        if hasattr(self, "_prefetched_grade_band"):
+            return self._prefetched_grade_band
         return GradeBand.for_score(self.total_score)
 
     @property
@@ -748,6 +752,9 @@ class TermResult(models.Model):
 
     def clean(self):
         super().clean()
+        # Publication eligibility is controlled by staff permissions and the
+        # approval workflow. Incomplete results may be published when an
+        # authorised administrator or designated class teacher approves them.
         if bool(self.approved_by_id) != bool(self.approved_at):
             raise ValidationError(
                 "A result approval must record both the approving administrator and timestamp."

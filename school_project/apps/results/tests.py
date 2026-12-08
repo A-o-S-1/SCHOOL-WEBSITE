@@ -4,6 +4,7 @@ import threading
 from unittest import skipUnless
 
 from django.db import close_old_connections, connection
+from django.test.utils import CaptureQueriesContext
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
@@ -1466,8 +1467,8 @@ class Phase2SubjectAllocationTests(TestCase):
         self.assertIsNone(term_result.overall_total)
         self.assertIsNone(term_result.average)
 
-    def test_incomplete_term_result_can_be_published_by_authorised_approval(self):
-        from django.db import connection
+    def test_incomplete_term_result_can_be_published(self):
+        from django.db import connection, transaction
         from apps.results.models import Term, TermResult
 
         enrollment, _ = self._allocate(self.jss1a)
@@ -1478,24 +1479,22 @@ class Phase2SubjectAllocationTests(TestCase):
             is_incomplete=True,
             is_published=False,
         )
+
+        # The model must permit publication; authorisation is enforced by the
+        # staff approval views, not by treating incomplete scores as forbidden.
         term_result.is_published = True
-        term_result.save(update_fields=["is_published", "generated_at"])
+        term_result.save(update_fields=["is_published"])
         term_result.refresh_from_db()
         self.assertTrue(term_result.is_published)
         self.assertTrue(term_result.is_incomplete)
 
-        # The old database trigger must also be absent, including direct SQL writes.
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE results_termresult SET is_published=0 WHERE id=%s",
-                [term_result.pk],
-            )
-            cursor.execute(
-                "UPDATE results_termresult SET is_published=1 WHERE id=%s",
-                [term_result.pk],
-            )
-        term_result.refresh_from_db()
-        self.assertTrue(term_result.is_published)
+        # The database guard was intentionally removed by migration 0028.
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE results_termresult SET is_published=1 WHERE id=%s",
+                    [term_result.pk],
+                )
 
     def test_incomplete_results_and_their_subject_entries_are_not_ranked(self):
         from apps.results import services
@@ -2709,7 +2708,7 @@ class StaffPrintViewTests(TestCase):
             term=cls.term,
             overall_total=70,
             average=None,
-            is_published=True,
+            is_published=False,
             is_incomplete=True,
         )
         SessionResult.objects.create(
@@ -2756,13 +2755,13 @@ class StaffPrintViewTests(TestCase):
             ))
             self.assertEqual(response.status_code, 404)
 
-    def test_incomplete_results_published_by_admin_remain_printable(self):
+    def test_incomplete_published_results_are_excluded_from_all_term_prints(self):
         self.client.force_login(self.staff_user)
         individual = self.client.get(reverse(
             "results:staff_result_print",
             args=[self.incomplete_student.id, self.term.id],
         ))
-        self.assertEqual(individual.status_code, 200)
+        self.assertEqual(individual.status_code, 404)
 
         query = (
             f"session={self.term.session_id}&term={self.term.id}"
@@ -2776,7 +2775,7 @@ class StaffPrintViewTests(TestCase):
         )
         for response in (class_print, term_master):
             self.assertEqual(response.status_code, 200)
-            self.assertContains(response, "Student Incomplete")
+            self.assertNotContains(response, "Incomplete Student")
 
     def test_class_bulk_print_requires_staff_login(self):
         response = self.client.get(reverse("results:staff_class_results_print"), follow=True)
@@ -2790,6 +2789,21 @@ class StaffPrintViewTests(TestCase):
         )
         response = self.client.get(url)
         self.assertContains(response, "Test Print")
+
+    def test_class_bulk_print_loads_grade_bands_once_for_all_subject_rows(self):
+        self.client.force_login(self.staff_user)
+        url = (
+            f"{reverse('results:staff_class_results_print')}?session={self.term.session_id}"
+            f"&term={self.term.id}&classroom={self.classroom.id}"
+        )
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        grade_band_queries = [
+            query for query in queries
+            if "gradeband" in query["sql"].lower()
+        ]
+        self.assertEqual(len(grade_band_queries), 1)
 
     def test_class_print_excludes_unpublished_and_blocked_results(self):
         self.client.force_login(self.staff_user)

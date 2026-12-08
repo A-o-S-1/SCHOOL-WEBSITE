@@ -69,35 +69,36 @@
                 </table>
             </div>
 
-            {% if psychomotor_ratings %}
-            <h3 class="result-sheet__section-title">Psychomotor Skills &amp; Social Behaviour</h3>
-            <div class="psychomotor-grid">
-                <div>
-                    <h4>Psychomotor Skills</h4>
-                    <table class="result-psychomotor-table">
-                        {% for rating in psychomotor_ratings %}
-                        {% if rating.skill.category == "psychomotor" %}
-                        <tr><td class="align-left">{{ rating.skill.name }}</td><td>{{ rating.rating }}</td></tr>
-                        {% endif %}
-                        {% endfor %}
+            <h3 class="result-sheet__section-title">Psychomotor &amp; Behavioural Development</h3>
+            <div class="result-development-grid">
+                <div class="result-development-panel">
+                    <h4>Psychomotor Development</h4>
+                    <table class="result-development-table">
+                        <thead><tr><th>Skill</th><th>A</th><th>B</th><th>C</th><th>D</th></tr></thead>
+                        <tbody>
+                            {% for skill in psychomotor_print_skills %}
+                            <tr><td class="align-left">{{ skill }}</td><td></td><td></td><td></td><td></td></tr>
+                            {% endfor %}
+                        </tbody>
                     </table>
                 </div>
-                <div>
-                    <h4>Social Behaviour</h4>
-                    <table class="result-psychomotor-table">
-                        {% for rating in psychomotor_ratings %}
-                        {% if rating.skill.category == "social" %}
-                        <tr><td class="align-left">{{ rating.skill.name }}</td><td>{{ rating.rating }}</td></tr>
-                        {% endif %}
-                        {% endfor %}
+                <div class="result-development-panel">
+                    <h4>Behavioural / Affective Development</h4>
+                    <table class="result-development-table">
+                        <thead><tr><th>Behaviour</th><th>A</th><th>B</th><th>C</th><th>D</th></tr></thead>
+                        <tbody>
+                            {% for behaviour in behavioural_print_items %}
+                            <tr><td class="align-left">{{ behaviour }}</td><td></td><td></td><td></td><td></td></tr>
+                            {% endfor %}
+                        </tbody>
                     </table>
                 </div>
             </div>
-            <p class="result-sheet__key">Key: 5 = Excellent, 4 = Good, 3 = Fair, 2 = Poor, 1 = Very Poor</p>
-            {% endif %}
+            <p class="result-sheet__key"><strong>Assessment Key:</strong> A = Excellent &nbsp; B = Good &nbsp; C = Fair &nbsp; D = Very Bad. Mark one box per item by hand.</p>
 
             <div class="result-remarks">
                 <p><strong>Form/Class Teacher:</strong> {% if class_teacher %}{{ class_teacher.full_name }}{% else %}—{% endif %}</p>
+                <p class="result-teacher-phone"><strong>Form/Class Teacher's Phone Number:</strong> <span></span></p>
                 <p><strong>Class Teacher's Remark:</strong> {{ term_result.class_teacher_remark|default:"—" }}</p>
                 <p><strong>Administrator's Remark:</strong> {{ term_result.administrator_remark|default:"—" }}</p>
                 {% if term_result.term.next_term_fees %}

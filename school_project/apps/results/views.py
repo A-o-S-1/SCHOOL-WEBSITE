@@ -42,6 +42,7 @@ from .models import (
     EnrollmentSubjectOffering,
     Term,
     TermResult,
+    GradeBand,
     PromotionBatch,
     PromotionDecision,
     PromotionDecisionAudit,
@@ -49,6 +50,18 @@ from .models import (
 from apps.academics.models import Subject
 
 IT_STAFF_PERMISSION = "results.access_student_results"
+
+# Printed-only assessment grids: teachers mark one A-D box by hand.
+PSYCHOMOTOR_PRINT_SKILLS = (
+    "Handwriting", "Drawing", "Handwork / Craft", "Sports / Physical Skills",
+    "Hand-Eye Coordination", "Use of Tools", "Practical Skills", "Musical Skills",
+)
+BEHAVIOURAL_PRINT_ITEMS = (
+    "Aesthetic Appreciation", "Attendance at Class", "Creativity", "Honesty",
+    "Initiative", "Leadership Role", "Neatness", "Obedience", "Politeness",
+    "Punctuality", "Self-Control", "Sense of Responsibility", "Sociability",
+    "Organizational Ability", "Perseverance", "Spirit of Co-operation",
+)
 
 
 def _student_csv_snapshot(student):
@@ -1191,6 +1204,7 @@ class MasterSheetView(View):
                     term=term,
                     is_published=True,
                     is_blocked=False,
+                    is_incomplete=False,
                 )
             }
             students = [
@@ -1242,7 +1256,7 @@ class StaffResultPrintView(View):
         term = get_object_or_404(Term, pk=term_id)
         term_result = get_object_or_404(
             TermResult, student=student, term=term,
-            is_published=True, is_blocked=False,
+            is_published=True, is_blocked=False, is_incomplete=False,
         )
         enrollment = StudentEnrollment.objects.filter(
             student=student, academic_session=term.session
@@ -1264,6 +1278,8 @@ class StaffResultPrintView(View):
             "result_entries": result_entries,
             "psychomotor_ratings": psychomotor_ratings,
             "class_teacher": class_teacher_assignment.teacher if class_teacher_assignment else None,
+            "psychomotor_print_skills": PSYCHOMOTOR_PRINT_SKILLS,
+            "behavioural_print_items": BEHAVIOURAL_PRINT_ITEMS,
         })
 
 
@@ -1297,7 +1313,7 @@ class StaffClassResultsPrintView(View):
             result.student_id: result
             for result in TermResult.objects.filter(
                 student__in=students, term=term,
-                is_published=True, is_blocked=False,
+                is_published=True, is_blocked=False, is_incomplete=False,
             )
         }
         result_entries = []
@@ -1305,6 +1321,17 @@ class StaffClassResultsPrintView(View):
             result_entries.extend(
                 services.eligible_result_entries(student, term).select_related("subject")
             )
+        # Resolve the grading scale once for the whole batch. ResultEntry.grade_code
+        # and .remark are both used by the result-sheet template; without this
+        # preload each property performs another GradeBand query per subject row.
+        grade_bands = list(GradeBand.objects.all())
+        for entry in result_entries:
+            score = entry.total_score
+            entry._prefetched_grade_band = next(
+                (band for band in grade_bands if band.min_score <= score <= band.max_score),
+                None,
+            )
+
         entries_by_student = {}
         for entry in result_entries:
             entries_by_student.setdefault(entry.student_id, []).append(entry)
@@ -1333,6 +1360,8 @@ class StaffClassResultsPrintView(View):
                 "result_entries": entries_by_student.get(student.id, []),
                 "psychomotor_ratings": ratings_by_student.get(student.id, []),
                 "class_teacher": class_teacher,
+                "psychomotor_print_skills": PSYCHOMOTOR_PRINT_SKILLS,
+                "behavioural_print_items": BEHAVIOURAL_PRINT_ITEMS,
             })
 
         return render(request, self.template_name, {

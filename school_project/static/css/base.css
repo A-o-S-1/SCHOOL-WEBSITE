@@ -1117,3 +1117,48 @@ input[name="website"] {
 @media print {
     .result-sheet__official-stamp { break-inside: avoid; }
 }
+
+
+/* Printed result presentation update: A4 portrait with handwritten A-D grids. */
+.result-development-grid { display:grid; grid-template-columns:0.9fr 1.1fr; gap:0.8rem; margin-top:0.35rem; }
+.result-development-panel { min-width:0; }
+.result-development-panel h4 { margin:0 0 0.25rem; font-size:0.82rem; color:var(--color-navy); }
+.result-development-table { width:100%; border-collapse:collapse; table-layout:fixed; font-size:0.72rem; }
+.result-development-table th,.result-development-table td { border:1px solid #555; padding:0.2rem 0.22rem; text-align:center; height:1.15rem; }
+.result-development-table th { background:#f1f1f1; color:#111; font-weight:700; }
+.result-development-table th:first-child { width:64%; text-align:left; }
+.result-development-table td:first-child { text-align:left; }
+.result-development-table th:not(:first-child) { width:9%; }
+.result-teacher-phone span { display:inline-block; width:180px; height:1em; border-bottom:1px solid #222; vertical-align:bottom; }
+
+@media print {
+    @page { size:A4 portrait; margin:7mm; }
+    .result-sheet { width:100%; max-width:none; padding:0; margin:0; border:0; border-radius:0; color:#111; font-size:0.68rem; line-height:1.12; break-inside:avoid; page-break-inside:avoid; }
+    .result-sheet__header { margin-bottom:0.3rem; padding-bottom:0.25rem; gap:0.45rem; border-bottom-width:1px; }
+    .result-sheet__header h2 { font-size:0.95rem; }
+    .result-sheet__header p { font-size:0.62rem; }
+    .result-sheet__crest { width:34px; height:34px; }
+    .result-info-table { margin-bottom:0.3rem; font-size:0.62rem; }
+    .result-info-table th,.result-info-table td { padding:0.12rem 0.2rem; }
+    .result-sheet__section-title { font-size:0.72rem; margin:0.28rem 0 0.12rem; padding-bottom:0.12rem; }
+    .table-scroll { overflow:visible; }
+    .result-subjects-table { min-width:0; width:100%; table-layout:fixed; font-size:0.61rem; }
+    .result-subjects-table th,.result-subjects-table td { padding:0.1rem 0.13rem; font-size:0.59rem; overflow-wrap:anywhere; }
+    .result-subjects-table th:first-child,.result-subjects-table td:first-child { width:22%; }
+    .result-development-grid { grid-template-columns:0.9fr 1.1fr; gap:0.45rem; margin-top:0.15rem; }
+    .result-development-panel h4 { font-size:0.64rem; margin-bottom:0.1rem; }
+    .result-development-table { font-size:0.56rem; }
+    .result-development-table th,.result-development-table td { padding:0.045rem 0.1rem; height:0.78rem; line-height:1.05; }
+    .result-development-table th:first-child { width:64%; }
+    .result-development-table th:not(:first-child) { width:9%; }
+    .result-sheet__key { font-size:0.56rem; margin:0.12rem 0; }
+    .result-remarks { margin-top:0.25rem; padding-top:0.2rem; font-size:0.62rem; }
+    .result-remarks p { font-size:0.6rem; margin:0.1rem 0; }
+    .result-teacher-phone span { width:145px; }
+    .result-sheet__approval-footer { margin-top:0.35rem !important; gap:0.5rem !important; }
+    .result-sheet__official-stamp img { width:72px !important; }
+    .principal-signature { width:175px !important; }
+    .principal-signature > div { height:25px !important; }
+    .printable-student-sheet { break-after:page; page-break-after:always; }
+    .printable-student-sheet:last-child { break-after:auto; page-break-after:auto; }
+}
