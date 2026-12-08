@@ -285,8 +285,11 @@ class OnlineScoreEntryTests(TestCase):
         self.assertEqual(entry.ca_score, 0)
         self.assertEqual(entry.exam_score, 0)
         summary = TermResult.objects.get(student=self.student, term=self.term)
-        self.assertEqual(summary.overall_total, 0)
-        self.assertFalse(summary.is_incomplete)
+        # 0/0 means the student did not sit this subject. With no other
+        # sat subjects, the result has no examination score to total or rank.
+        self.assertIsNone(summary.overall_total)
+        self.assertTrue(summary.is_incomplete)
+        self.assertIsNone(summary.average)
         self.assertFalse(summary.is_published)
         audit = ResultEntryAudit.objects.get(result_entry=entry)
         self.assertEqual(audit.actor, self.teacher_user)

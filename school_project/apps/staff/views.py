@@ -257,10 +257,13 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                         for form in formset.forms:
                             data = form.cleaned_data
                             ca, exam = data["ca_score"], data["exam_score"]
-                            if ca is None and exam is None:
-                                continue
                             student_id = data["student_id"]
                             entry = existing_entries.get(student_id)
+                            if ca is None and exam is None:
+                                # Persist an explicit 0/0 row so the offered
+                                # subject is recorded as NOT SAT. An absent row
+                                # means the subject's status has not been entered.
+                                ca, exam = 0, 0
                             if entry is None:
                                 entry = ResultEntry(
                                     student_id=student_id, term=term, subject=assignment.subject,

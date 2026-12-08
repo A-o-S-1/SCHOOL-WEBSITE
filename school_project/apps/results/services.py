@@ -511,13 +511,18 @@ def ordinal(n):
 
 
 def eligible_result_entries(student, term):
-    """Return only entries allowed by session offerings.
+    """Return offered subject entries for which the student sat the exam.
 
-    Enrollments without any Phase 2 offering records are legacy records.
-    They keep their historical result behavior until an offering workflow
-    explicitly creates and reconciles those offerings.
+    A subject is NOT SAT only when both CA and examination scores are blank
+    or zero. Missing ResultEntry rows remain incomplete until staff record
+    either a score or an explicit 0/0 NOT SAT status. The underlying
+    subject-offering records are deliberately left unchanged.
     """
-    entries = ResultEntry.objects.filter(student=student, term=term)
+    from django.db.models import Q
+
+    entries = ResultEntry.objects.filter(student=student, term=term).filter(
+        Q(ca_score__gt=0) | Q(exam_score__gt=0)
+    )
     enrollment = StudentEnrollment.objects.filter(
         student=student,
         academic_session=term.session,
@@ -537,7 +542,9 @@ def eligible_result_entries(student, term):
 
 
 def result_verification_readiness(student, term):
-    """Return whether every subject offered to this session enrolment is verified."""
+    """Only sat subjects require verification; students with no sat scores are blocked."""
+    from django.db.models import Q
+
     enrollment = StudentEnrollment.objects.filter(
         student=student,
         academic_session=term.session,
@@ -545,43 +552,52 @@ def result_verification_readiness(student, term):
     if enrollment is None:
         return False, ["No enrolment exists for this student in the selected session."]
 
-    offered_ids = list(EnrollmentSubjectOffering.objects.filter(
-        enrollment=enrollment,
-        status="offered",
-    ).values_list("subject_id", flat=True))
-    if offered_ids:
-        entries = ResultEntry.objects.filter(
-            student=student,
-            term=term,
-            subject_id__in=offered_ids,
-        )
-        verified_ids = set(entries.filter(
-            verified_by__isnull=False,
-            verified_at__isnull=False,
-        ).values_list("subject_id", flat=True))
-        missing_ids = set(offered_ids) - verified_ids
-        if missing_ids:
-            from apps.academics.models import Subject
-            missing = list(Subject.objects.filter(pk__in=missing_ids).order_by("name").values_list("name", flat=True))
-            return False, missing
-        return True, []
+    offerings_exist = EnrollmentSubjectOffering.objects.filter(
+        enrollment=enrollment
+    ).exists()
+    entries = ResultEntry.objects.filter(student=student, term=term).filter(
+        Q(ca_score__gt=0) | Q(exam_score__gt=0)
+    )
+    if offerings_exist:
+        offered_ids = EnrollmentSubjectOffering.objects.filter(
+            enrollment=enrollment,
+            status="offered",
+        ).values_list("subject_id", flat=True)
+        entries = entries.filter(subject_id__in=offered_ids)
 
-    # Legacy enrolments without frozen offering rows: every recorded subject
-    # score must be verified, and at least one score must exist.
-    entries = ResultEntry.objects.filter(student=student, term=term)
     if not entries.exists():
-        return False, ["No subject scores have been entered."]
-    if entries.filter(verified_by__isnull=True).exists() or entries.filter(verified_at__isnull=True).exists():
-        return False, ["One or more entered subject scores remain unverified."]
+        return False, ["No examination scores recorded for this student."]
+
+    unverified = entries.filter(
+        Q(verified_by__isnull=True) | Q(verified_at__isnull=True)
+    )
+    if unverified.exists():
+        from apps.academics.models import Subject
+        missing_ids = unverified.values_list("subject_id", flat=True).distinct()
+        missing = list(
+            Subject.objects.filter(pk__in=missing_ids)
+            .order_by("name").values_list("name", flat=True)
+        )
+        return False, missing or ["One or more examination scores remain unverified."]
     return True, []
 
 
 def recalculate_term_result_totals(student, term):
-    """Recompute one student's term summary with a single score query."""
-    from django.db.models import Sum, Count
+    """Recompute totals and average using only subjects the student sat."""
+    from decimal import Decimal
+    from django.db.models import Sum, Count, F, Value, DecimalField
+    from django.db.models.functions import Coalesce
 
-    aggregate = eligible_result_entries(student, term).aggregate(
-        total=Sum("ca_score") + Sum("exam_score"), count=Count("id")
+    score_field = DecimalField(max_digits=5, decimal_places=1)
+    zero_score = Value(Decimal("0.0"), output_field=score_field)
+    entries = eligible_result_entries(student, term)
+    aggregate = entries.aggregate(
+        total=Sum(
+            Coalesce(F("ca_score"), zero_score, output_field=score_field)
+            + Coalesce(F("exam_score"), zero_score, output_field=score_field),
+            output_field=score_field,
+        ),
+        count=Count("id"),
     )
     count = aggregate["count"] or 0
     total = aggregate["total"] or 0
@@ -589,23 +605,24 @@ def recalculate_term_result_totals(student, term):
     if term_result.is_published:
         return term_result
 
+    # An explicit 0/0 row marks an offered subject as NOT SAT. A completely
+    # missing row is different: staff have not recorded a status for that
+    # offered subject yet, so the term result remains incomplete.
     enrollment = StudentEnrollment.objects.filter(
-        student=student,
-        academic_session=term.session,
+        student=student, academic_session=term.session
     ).first()
-    is_incomplete = False
-    if enrollment is not None:
-        offered_count = EnrollmentSubjectOffering.objects.filter(
-            enrollment=enrollment,
-            status="offered",
-        ).count()
-        if offered_count:
-            is_incomplete = count < offered_count
-
+    missing_offered_subjects = False
+    if enrollment and EnrollmentSubjectOffering.objects.filter(enrollment=enrollment).exists():
+        offered_ids = set(EnrollmentSubjectOffering.objects.filter(
+            enrollment=enrollment, status="offered"
+        ).values_list("subject_id", flat=True))
+        recorded_ids = set(ResultEntry.objects.filter(
+            student=student, term=term, subject_id__in=offered_ids
+        ).values_list("subject_id", flat=True))
+        missing_offered_subjects = bool(offered_ids - recorded_ids)
+    is_incomplete = count == 0 or missing_offered_subjects
     term_result.overall_total = None if is_incomplete else total
-    term_result.average = None if is_incomplete else (
-        round(total / count, 1) if count else None
-    )
+    term_result.average = None if is_incomplete else round(total / count, 1)
     term_result.is_incomplete = is_incomplete
     term_result.save(update_fields=["overall_total", "average", "is_incomplete"])
     return term_result
@@ -616,7 +633,12 @@ def recalculate_term_result_totals_bulk(students, term):
 
     Caller must hold row locks for these students' TermResult records.
     """
-    from django.db.models import Count, Exists, F, OuterRef, Q, Sum
+    from decimal import Decimal
+    from django.db.models import Count, Exists, F, OuterRef, Q, Sum, Value, DecimalField
+    from django.db.models.functions import Coalesce
+
+    score_field = DecimalField(max_digits=5, decimal_places=1)
+    zero_score = Value(Decimal("0.0"), output_field=score_field)
     from .models import TermResult
 
     student_ids = sorted({student.pk for student in students})
@@ -653,25 +675,57 @@ def recalculate_term_result_totals_bulk(students, term):
     ).annotate(
         _has_offerings=Exists(enrollment_has_offerings),
         _is_offered=Exists(matching_offered_subject),
-    ).filter(Q(_has_offerings=False) | Q(_is_offered=True))
+    ).filter(
+        (Q(_has_offerings=False) | Q(_is_offered=True))
+        & (Q(ca_score__gt=0) | Q(exam_score__gt=0))
+    )
     score_totals = {row["student_id"]: row for row in eligible_entries.values(
         "student_id"
     ).annotate(
-        total=Sum(F("ca_score") + F("exam_score")), count=Count("pk")
+        total=Sum(
+            Coalesce(F("ca_score"), zero_score, output_field=score_field)
+            + Coalesce(F("exam_score"), zero_score, output_field=score_field),
+            output_field=score_field,
+        ),
+        count=Count("pk")
     )}
-    offered_counts = {row["enrollment__student_id"]: row["count"] for row in EnrollmentSubjectOffering.objects.filter(
-        enrollment__academic_session=term.session,
-        enrollment__student_id__in=student_ids, status="offered",
-    ).values("enrollment__student_id").annotate(count=Count("pk"))}
+    # Track subject-row coverage separately from score eligibility. A recorded
+    # 0/0 row is an explicit NOT SAT decision; an absent row for an offered
+    # subject is still missing work and keeps the result incomplete.
+    enrollment_rows = list(StudentEnrollment.objects.filter(
+        academic_session=term.session, student_id__in=student_ids
+    ).values_list("id", "student_id"))
+    enrollment_id_by_student = {student_id: enrollment_id for enrollment_id, student_id in enrollment_rows}
+    offering_rows = list(EnrollmentSubjectOffering.objects.filter(
+        enrollment_id__in=list(enrollment_id_by_student.values())
+    ).values_list("enrollment__student_id", "subject_id", "status"))
+    has_offerings = set()
+    offered_subjects_by_student = {}
+    for student_id, subject_id, status in offering_rows:
+        has_offerings.add(student_id)
+        if status == "offered":
+            offered_subjects_by_student.setdefault(student_id, set()).add(subject_id)
+    recorded_subjects_by_student = {}
+    if offered_subjects_by_student:
+        coverage_rows = ResultEntry.objects.filter(
+            term=term, student_id__in=student_ids,
+            subject_id__in={subject_id for ids in offered_subjects_by_student.values() for subject_id in ids},
+        ).values_list("student_id", "subject_id")
+        for student_id, subject_id in coverage_rows:
+            recorded_subjects_by_student.setdefault(student_id, set()).add(subject_id)
 
     for summary in summaries:
         aggregate = score_totals.get(summary.student_id, {})
         count = aggregate.get("count", 0) or 0
         total = aggregate.get("total") or 0
-        offered_count = offered_counts.get(summary.student_id, 0)
-        incomplete = bool(offered_count and count < offered_count)
+        offered_ids = offered_subjects_by_student.get(summary.student_id, set())
+        missing_offered_subjects = (
+            summary.student_id in has_offerings
+            and bool(offered_ids - recorded_subjects_by_student.get(summary.student_id, set()))
+        )
+        incomplete = count == 0 or missing_offered_subjects
         summary.overall_total = None if incomplete else total
-        summary.average = None if incomplete or not count else round(total / count, 1)
+        summary.average = None if incomplete else round(total / count, 1)
         summary.is_incomplete = incomplete
     TermResult.objects.bulk_update(
         summaries, ["overall_total", "average", "is_incomplete"], batch_size=500

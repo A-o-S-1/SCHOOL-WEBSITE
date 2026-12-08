@@ -96,7 +96,10 @@ def verification_dashboard(request):
         published_student_ids = set(TermResult.objects.filter(
             term=selected_term, is_published=True
         ).values_list("student_id", flat=True))
-        entries = ResultEntry.objects.filter(term=selected_term).select_related(
+        from django.db.models import Q
+        entries = ResultEntry.objects.filter(term=selected_term).filter(
+            Q(ca_score__gt=0) | Q(exam_score__gt=0)
+        ).select_related(
             "student", "subject", "verified_by"
         ).order_by("student__last_name", "student__first_name", "subject__name")
         if is_it_staff:
@@ -185,8 +188,11 @@ def verify_result_entry(request, entry_id):
     ).exists():
         messages.error(request, "This subject is not marked Offered for the student's selected session.")
         return redirect(f"{reverse('results:verification_dashboard')}?term={entry.term_id}")
-    if entry.ca_score is None or entry.exam_score is None:
-        messages.error(request, "Both CA and Examination scores must be entered before verification.")
+    if not ((entry.ca_score or 0) > 0 or (entry.exam_score or 0) > 0):
+        messages.error(
+            request,
+            "This subject is marked NOT SAT because both CA and Examination scores are blank or zero.",
+        )
         return redirect(f"{reverse('results:verification_dashboard')}?term={entry.term_id}")
     if entry.verified_at and entry.verified_by_id:
         messages.info(request, "This subject score has already been verified.")

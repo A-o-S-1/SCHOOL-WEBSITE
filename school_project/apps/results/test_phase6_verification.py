@@ -173,6 +173,27 @@ class Phase6VerificationTests(TestCase):
             result_entry=self.math_entry, actor=self.teacher_user, action="invalidated"
         ).exists())
 
+
+    def test_blank_score_submission_clears_existing_subject_to_not_sat_zeroes(self):
+        self.client.force_login(self.teacher_user)
+        response = self.client.post(
+            reverse("staff:teacher_score_entry", args=[self.math_assignment.pk]),
+            {
+                "term_id": str(self.term.pk),
+                "scores-TOTAL_FORMS": "1",
+                "scores-INITIAL_FORMS": "1",
+                "scores-MIN_NUM_FORMS": "0",
+                "scores-MAX_NUM_FORMS": "500",
+                "scores-0-student_id": str(self.student.pk),
+                "scores-0-ca_score": "",
+                "scores-0-exam_score": "",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.math_entry.refresh_from_db()
+        self.assertEqual(self.math_entry.ca_score, 0)
+        self.assertEqual(self.math_entry.exam_score, 0)
+
     def test_historical_score_entry_uses_session_enrollment_not_current_class(self):
         historic_session = AcademicSession.objects.create(
             label="2025/2026",
@@ -233,6 +254,121 @@ class Phase6VerificationTests(TestCase):
         self.math_entry.refresh_from_db()
         self.assertEqual(str(self.math_entry.ca_score), "20.0")
 
+
+    def test_zero_zero_offered_subject_is_not_sat_and_needs_no_verification(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+
+        ready, missing = services.result_verification_readiness(self.student, self.term)
+        self.assertFalse(ready)  # Mathematics is still sat and unverified.
+        self.assertIn("Mathematics", missing)
+        self.assertNotIn("English Studies", missing)
+
+        self.math_entry.verified_by = self.it_user
+        self.math_entry.verified_at = datetime.datetime.now(datetime.timezone.utc)
+        self.math_entry.save(update_fields=["verified_by", "verified_at"])
+        ready, missing = services.result_verification_readiness(self.student, self.term)
+        self.assertTrue(ready)
+        self.assertEqual(missing, [])
+
+    def test_either_positive_component_means_student_sat_subject(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 35
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        ready, missing = services.result_verification_readiness(self.student, self.term)
+        self.assertFalse(ready)
+        self.assertIn("English Studies", missing)
+
+        self.english_entry.ca_score = 20
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        ready, missing = services.result_verification_readiness(self.student, self.term)
+        self.assertFalse(ready)
+        self.assertIn("English Studies", missing)
+
+    def test_student_with_no_sat_subjects_is_blocked_with_clear_message(self):
+        ResultEntry.objects.filter(student=self.student, term=self.term).update(
+            ca_score=0, exam_score=0
+        )
+        ready, missing = services.result_verification_readiness(self.student, self.term)
+        self.assertFalse(ready)
+        self.assertEqual(missing, ["No examination scores recorded for this student."])
+
+        summary = services.recalculate_term_result_totals(self.student, self.term)
+        self.assertTrue(summary.is_incomplete)
+        self.assertIsNone(summary.overall_total)
+        self.assertIsNone(summary.average)
+
+    def test_totals_average_and_subject_ranking_exclude_not_sat_entries(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        summary = services.recalculate_term_result_totals(self.student, self.term)
+        self.assertFalse(summary.is_incomplete)
+        self.assertEqual(summary.overall_total, 70)
+        self.assertEqual(summary.average, 70.0)
+        eligible_ids = set(
+            services.eligible_result_entries(self.student, self.term).values_list("pk", flat=True)
+        )
+        self.assertEqual(eligible_ids, {self.math_entry.pk})
+
+
+    def test_missing_result_entry_is_not_sat_but_keeps_offered_subject_incomplete(self):
+        ResultEntry.objects.filter(student=self.student, term=self.term).delete()
+        ready, missing = services.result_verification_readiness(self.student, self.term)
+        self.assertFalse(ready)
+        self.assertEqual(missing, ["No examination scores recorded for this student."])
+        summary = services.recalculate_term_result_totals(self.student, self.term)
+        self.assertTrue(summary.is_incomplete)
+        self.assertIsNone(summary.overall_total)
+        self.assertIsNone(summary.average)
+
+    def test_bulk_recalculation_uses_only_sat_subjects_and_blocks_zero_sat_student(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        summaries = services.recalculate_term_result_totals_bulk([self.student], self.term)
+        self.assertEqual(len(summaries), 1)
+        self.assertFalse(summaries[0].is_incomplete)
+        self.assertEqual(summaries[0].overall_total, 70)
+        self.assertEqual(summaries[0].average, 70.0)
+
+        ResultEntry.objects.filter(student=self.student, term=self.term).update(
+            ca_score=0, exam_score=0
+        )
+        summaries = services.recalculate_term_result_totals_bulk([self.student], self.term)
+        self.assertTrue(summaries[0].is_incomplete)
+        self.assertIsNone(summaries[0].overall_total)
+        self.assertIsNone(summaries[0].average)
+
+    def test_verification_dashboard_hides_not_sat_subjects(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        self.client.force_login(self.it_user)
+        response = self.client.get(reverse("results:verification_dashboard"), {
+            "term": self.term.pk,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Mathematics")
+        self.assertNotContains(response, "English Studies")
+
+    def test_not_sat_subject_cannot_be_verified_or_audited(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        self.client.force_login(self.it_user)
+        response = self.client.post(reverse(
+            "results:verify_result_entry", args=[self.english_entry.pk]
+        ))
+        self.assertEqual(response.status_code, 302)
+        self.english_entry.refresh_from_db()
+        self.assertIsNone(self.english_entry.verified_by_id)
+        self.assertFalse(ResultEntryVerificationAudit.objects.filter(
+            result_entry=self.english_entry, action="verified"
+        ).exists())
+
     def test_admin_publication_requires_every_offered_subject_verified(self):
         ready, missing = services.result_verification_readiness(self.student, self.term)
         self.assertFalse(ready)
@@ -269,6 +405,48 @@ class Phase6VerificationTests(TestCase):
         self.assertTrue(self.term_result.is_published)
         self.assertEqual(self.term_result.approved_by, self.admin_user)
         self.assertIsNotNone(self.term_result.approved_at)
+
+
+    def test_database_allows_publication_when_only_sat_subjects_are_verified(self):
+        self.english_entry.ca_score = 0
+        self.english_entry.exam_score = 0
+        self.english_entry.save(update_fields=["ca_score", "exam_score"])
+        self.math_entry.verified_by = self.it_user
+        self.math_entry.verified_at = datetime.datetime.now(datetime.timezone.utc)
+        self.math_entry.save(update_fields=["verified_by", "verified_at"])
+        self.term_result.approved_by = self.admin_user
+        self.term_result.approved_at = datetime.datetime.now(datetime.timezone.utc)
+        self.term_result.save(update_fields=["approved_by", "approved_at"])
+        with transaction.atomic():
+            TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+        self.term_result.refresh_from_db()
+        self.assertTrue(self.term_result.is_published)
+
+    def test_database_blocks_publication_when_student_has_no_sat_scores(self):
+        ResultEntry.objects.filter(student=self.student, term=self.term).update(
+            ca_score=0, exam_score=0
+        )
+        self.term_result.approved_by = self.admin_user
+        self.term_result.approved_at = datetime.datetime.now(datetime.timezone.utc)
+        self.term_result.save(update_fields=["approved_by", "approved_at"])
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+
+    def test_database_blocks_publication_when_an_offered_subject_has_no_entry(self):
+        self.math_entry.verified_by = self.it_user
+        self.math_entry.verified_at = datetime.datetime.now(datetime.timezone.utc)
+        self.math_entry.save(update_fields=["verified_by", "verified_at"])
+        self.english_entry.delete()
+        self.term_result.approved_by = self.admin_user
+        self.term_result.approved_at = datetime.datetime.now(datetime.timezone.utc)
+        self.term_result.save(update_fields=["approved_by", "approved_at"])
+        # Simulate a stale/corrupted summary so the database trigger itself
+        # must enforce the missing offered-subject row rule.
+        TermResult.objects.filter(pk=self.term_result.pk).update(is_incomplete=False)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
 
     def test_database_rejects_direct_publication_transition_with_unverified_subject(self):
         with self.assertRaises(IntegrityError):

@@ -489,7 +489,7 @@ class TermResultAdmin(admin.ModelAdmin):
     def verification_status(self, obj):
         ready, missing = services.result_verification_readiness(obj.student, obj.term)
         if ready:
-            return "All offered subjects verified"
+            return "All sat subjects verified"
         return f"{len(missing)} pending / missing"
 
     def print_link(self, obj):
@@ -506,15 +506,19 @@ class TermResultAdmin(admin.ModelAdmin):
         published = 0
         incomplete_count = 0
         unverified_count = 0
+        no_scores_count = 0
         for row in locked:
             if row.is_published:
                 continue
-            if row.is_incomplete:
-                incomplete_count += 1
-                continue
             ready, missing_subjects = services.result_verification_readiness(row.student, row.term)
             if not ready:
-                unverified_count += 1
+                if missing_subjects == ["No examination scores recorded for this student."]:
+                    no_scores_count += 1
+                else:
+                    unverified_count += 1
+                continue
+            if row.is_incomplete:
+                incomplete_count += 1
                 continue
             row.is_published = True
             row.approved_by = request.user
@@ -525,10 +529,12 @@ class TermResultAdmin(admin.ModelAdmin):
         if incomplete_count:
             message += f" {incomplete_count} incomplete result(s) were blocked."
         if unverified_count:
-            message += f" {unverified_count} result(s) were blocked because one or more offered subjects are not verified."
+            message += f" {unverified_count} result(s) were blocked because one or more sat subject scores are not verified."
+        if no_scores_count:
+            message += f" {no_scores_count} result(s) were blocked: No examination scores recorded for this student."
         self.message_user(
             request, message,
-            messages.WARNING if incomplete_count or unverified_count else messages.SUCCESS,
+            messages.WARNING if incomplete_count or unverified_count or no_scores_count else messages.SUCCESS,
         )
     publish_results.short_description = "Approve and publish selected verified results"
 
