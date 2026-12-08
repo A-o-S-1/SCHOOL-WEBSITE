@@ -17,7 +17,7 @@
         </div>
         <div class="staff-dashboard-actions">
             {% if perms.results.access_student_results and not user.is_superuser %}
-            <a href="{% url 'results:verification_dashboard' %}" class="btn btn--outline">Verify subject scores</a>
+            
             {% endif %}
             {% if perms.results.access_student_results or user.is_superuser or user.is_staff %}
             <a href="{% url 'staff:bulk_teaching_assignments' %}" class="btn btn--outline">Bulk teacher assignments</a>

@@ -1191,7 +1191,6 @@ class MasterSheetView(View):
                     term=term,
                     is_published=True,
                     is_blocked=False,
-                    is_incomplete=False,
                 )
             }
             students = [
@@ -1243,7 +1242,7 @@ class StaffResultPrintView(View):
         term = get_object_or_404(Term, pk=term_id)
         term_result = get_object_or_404(
             TermResult, student=student, term=term,
-            is_published=True, is_blocked=False, is_incomplete=False,
+            is_published=True, is_blocked=False,
         )
         enrollment = StudentEnrollment.objects.filter(
             student=student, academic_session=term.session
@@ -1298,7 +1297,7 @@ class StaffClassResultsPrintView(View):
             result.student_id: result
             for result in TermResult.objects.filter(
                 student__in=students, term=term,
-                is_published=True, is_blocked=False, is_incomplete=False,
+                is_published=True, is_blocked=False,
             )
         }
         result_entries = []

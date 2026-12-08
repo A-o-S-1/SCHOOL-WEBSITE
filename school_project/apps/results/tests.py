@@ -1466,9 +1466,8 @@ class Phase2SubjectAllocationTests(TestCase):
         self.assertIsNone(term_result.overall_total)
         self.assertIsNone(term_result.average)
 
-    def test_incomplete_term_result_cannot_be_published(self):
-        from django.core.exceptions import ValidationError
-        from django.db import IntegrityError, connection, transaction
+    def test_incomplete_term_result_can_be_published_by_authorised_approval(self):
+        from django.db import connection
         from apps.results.models import Term, TermResult
 
         enrollment, _ = self._allocate(self.jss1a)
@@ -1480,16 +1479,23 @@ class Phase2SubjectAllocationTests(TestCase):
             is_published=False,
         )
         term_result.is_published = True
-        with self.assertRaises(ValidationError):
-            term_result.save()
+        term_result.save(update_fields=["is_published", "generated_at"])
+        term_result.refresh_from_db()
+        self.assertTrue(term_result.is_published)
+        self.assertTrue(term_result.is_incomplete)
 
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "UPDATE results_termresult SET is_published=1 WHERE id=%s",
-                        [term_result.pk],
-                    )
+        # The old database trigger must also be absent, including direct SQL writes.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE results_termresult SET is_published=0 WHERE id=%s",
+                [term_result.pk],
+            )
+            cursor.execute(
+                "UPDATE results_termresult SET is_published=1 WHERE id=%s",
+                [term_result.pk],
+            )
+        term_result.refresh_from_db()
+        self.assertTrue(term_result.is_published)
 
     def test_incomplete_results_and_their_subject_entries_are_not_ranked(self):
         from apps.results import services
@@ -2703,7 +2709,7 @@ class StaffPrintViewTests(TestCase):
             term=cls.term,
             overall_total=70,
             average=None,
-            is_published=False,
+            is_published=True,
             is_incomplete=True,
         )
         SessionResult.objects.create(
@@ -2750,13 +2756,13 @@ class StaffPrintViewTests(TestCase):
             ))
             self.assertEqual(response.status_code, 404)
 
-    def test_incomplete_published_results_are_excluded_from_all_term_prints(self):
+    def test_incomplete_results_published_by_admin_remain_printable(self):
         self.client.force_login(self.staff_user)
         individual = self.client.get(reverse(
             "results:staff_result_print",
             args=[self.incomplete_student.id, self.term.id],
         ))
-        self.assertEqual(individual.status_code, 404)
+        self.assertEqual(individual.status_code, 200)
 
         query = (
             f"session={self.term.session_id}&term={self.term.id}"
@@ -2770,7 +2776,7 @@ class StaffPrintViewTests(TestCase):
         )
         for response in (class_print, term_master):
             self.assertEqual(response.status_code, 200)
-            self.assertNotContains(response, "Incomplete Student")
+            self.assertContains(response, "Student Incomplete")
 
     def test_class_bulk_print_requires_staff_login(self):
         response = self.client.get(reverse("results:staff_class_results_print"), follow=True)

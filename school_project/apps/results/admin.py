@@ -394,7 +394,7 @@ class ResultEntryAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "subject", "term",
-        "ca_score", "exam_score", "total_display", "grade_display", "verified_by", "verified_at",
+        "ca_score", "exam_score", "total_display", "grade_display",
     )
     list_filter = ("term", "subject", TermEnrollmentClassFilter)
     search_fields = (
@@ -439,7 +439,7 @@ class TermResultAdmin(admin.ModelAdmin):
     change_list_template = "admin/results_tools_link.html"
     list_display = (
         "student_name", "session_admission_number", "term", "average",
-        "position_in_class", "verification_status", "is_published", "approved_by", "approved_at", "is_blocked", "print_link",
+        "position_in_class", "publication_status", "is_published", "approved_by", "approved_at", "is_blocked", "print_link",
     )
     list_filter = ("term", TermEnrollmentClassFilter, "is_published", "is_blocked")
     search_fields = (
@@ -485,12 +485,15 @@ class TermResultAdmin(admin.ModelAdmin):
             academic_session_id=obj.term.session_id
         ).values_list("admission_number", flat=True).first() or "—"
 
-    @admin.display(description="Verification status")
-    def verification_status(self, obj):
-        ready, missing = services.result_verification_readiness(obj.student, obj.term)
-        if ready:
-            return "All sat subjects verified"
-        return f"{len(missing)} pending / missing"
+    @admin.display(description="Publication")
+    def publication_status(self, obj):
+        if obj.is_published:
+            return "Published"
+        if obj.is_blocked:
+            return "On hold"
+        if obj.is_incomplete:
+            return "Incomplete — administrator review"
+        return "Awaiting publication"
 
     def print_link(self, obj):
         url = reverse("results:staff_result_print", args=[obj.student_id, obj.term_id])
@@ -499,44 +502,31 @@ class TermResultAdmin(admin.ModelAdmin):
 
     @transaction.atomic
     def publish_results(self, request, queryset):
+        """Administrator publication is the final authority; no teacher verification gate."""
         if self._deny_approval_action(request):
             return
-        # Keep the same summary-row lock order as online score entry.
         locked = list(queryset.select_for_update().select_related("student", "term").order_by("pk"))
         published = 0
-        incomplete_count = 0
-        unverified_count = 0
-        no_scores_count = 0
+        already_published = 0
         for row in locked:
             if row.is_published:
-                continue
-            ready, missing_subjects = services.result_verification_readiness(row.student, row.term)
-            if not ready:
-                if missing_subjects == ["No examination scores recorded for this student."]:
-                    no_scores_count += 1
-                else:
-                    unverified_count += 1
-                continue
-            if row.is_incomplete:
-                incomplete_count += 1
+                already_published += 1
                 continue
             row.is_published = True
+            row.is_blocked = False
             row.approved_by = request.user
             row.approved_at = timezone.now()
-            row.save(update_fields=["is_published", "approved_by", "approved_at", "generated_at"])
+            row.save(update_fields=[
+                "is_published", "is_blocked", "approved_by", "approved_at", "generated_at"
+            ])
             published += 1
-        message = f"Approved and published {published} result(s)."
-        if incomplete_count:
-            message += f" {incomplete_count} incomplete result(s) were blocked."
-        if unverified_count:
-            message += f" {unverified_count} result(s) were blocked because one or more sat subject scores are not verified."
-        if no_scores_count:
-            message += f" {no_scores_count} result(s) were blocked: No examination scores recorded for this student."
         self.message_user(
-            request, message,
-            messages.WARNING if incomplete_count or unverified_count or no_scores_count else messages.SUCCESS,
+            request,
+            f"Approved and published {published} result(s). "
+            f"{already_published} result(s) were already published.",
+            messages.SUCCESS,
         )
-    publish_results.short_description = "Approve and publish selected verified results"
+    publish_results.short_description = "Approve & publish selected results"
 
     @transaction.atomic
     def unpublish_results(self, request, queryset):
@@ -551,8 +541,8 @@ class TermResultAdmin(admin.ModelAdmin):
                 row.approved_at = None
                 row.save(update_fields=["is_published", "approved_by", "approved_at", "generated_at"])
                 updated += 1
-        self.message_user(request, f"Unpublished {updated} result(s) and cleared their approval metadata.", messages.SUCCESS)
-    unpublish_results.short_description = "Unpublish selected results"
+        self.message_user(request, f"Disapproved and unpublished {updated} result(s).", messages.SUCCESS)
+    unpublish_results.short_description = "Disapprove & unpublish selected results"
 
     def recalculate_summary(self, request, queryset):
         """Recomputes overall_total/average from each selected student's ResultEntry rows."""
@@ -680,28 +670,6 @@ class ResultEntryAuditAdmin(admin.ModelAdmin):
     list_filter = ("source", "action", "created_at")
     search_fields = ("actor__username", "result_entry__student__first_name", "result_entry__student__last_name", "result_entry__subject__name")
     readonly_fields = ("result_entry", "actor", "action", "source", "previous_ca_score", "previous_exam_score", "new_ca_score", "new_exam_score", "created_at")
-
-    def has_add_permission(self, request):
-        return False
-
-    def has_change_permission(self, request, obj=None):
-        return False
-
-    def has_delete_permission(self, request, obj=None):
-        return False
-
-
-@admin.register(ResultEntryVerificationAudit)
-class ResultEntryVerificationAuditAdmin(admin.ModelAdmin):
-    list_display = ("result_entry", "action", "actor", "created_at")
-    list_filter = ("action", "created_at")
-    search_fields = (
-        "actor__username",
-        "result_entry__student__first_name",
-        "result_entry__student__last_name",
-        "result_entry__subject__name",
-    )
-    readonly_fields = ("result_entry", "action", "actor", "created_at")
 
     def has_add_permission(self, request):
         return False

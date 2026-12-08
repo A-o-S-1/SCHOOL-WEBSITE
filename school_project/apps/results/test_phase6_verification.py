@@ -21,7 +21,7 @@ from apps.results.models import (
     TermResult,
 )
 from apps.results.admin import TermResultAdmin
-from apps.staff.models import StaffMember, TeachingAssignment
+from apps.staff.models import ClassTeacherAssignment, StaffMember, TeachingAssignment
 
 
 class Phase6VerificationTests(TestCase):
@@ -58,6 +58,11 @@ class Phase6VerificationTests(TestCase):
             academic_session=cls.session,
             classroom=cls.classroom,
             subject=cls.math,
+        )
+        cls.class_teacher_assignment = ClassTeacherAssignment.objects.create(
+            teacher=cls.teacher,
+            academic_session=cls.session,
+            classroom=cls.classroom,
         )
 
         cls.it_user = User.objects.create_user(
@@ -369,12 +374,18 @@ class Phase6VerificationTests(TestCase):
             result_entry=self.english_entry, action="verified"
         ).exists())
 
-    def test_admin_publication_requires_every_offered_subject_verified(self):
-        ready, missing = services.result_verification_readiness(self.student, self.term)
-        self.assertFalse(ready)
-        self.assertIn("Mathematics", missing)
-        self.assertIn("English Studies", missing)
+    def test_class_teacher_can_publish_after_broadsheet_confirmation(self):
+        self.client.force_login(self.teacher_user)
+        response = self.client.post(
+            reverse("staff:class_teacher_publish", args=[self.class_teacher_assignment.pk]),
+            {"term_id": str(self.term.pk), "confirm_broadsheet": "yes"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.term_result.refresh_from_db()
+        self.assertTrue(self.term_result.is_published)
+        self.assertEqual(self.term_result.approved_by, self.teacher_user)
 
+    def test_admin_can_publish_without_subject_verification(self):
         request = SimpleNamespace(user=self.admin_user)
         model_admin = TermResultAdmin(TermResult, None)
         with patch.object(model_admin, "message_user"):
@@ -382,10 +393,11 @@ class Phase6VerificationTests(TestCase):
                 request, TermResult.objects.filter(pk=self.term_result.pk)
             )
         self.term_result.refresh_from_db()
-        self.assertFalse(self.term_result.is_published)
-        self.assertIsNone(self.term_result.approved_by_id)
+        self.assertTrue(self.term_result.is_published)
+        self.assertEqual(self.term_result.approved_by, self.admin_user)
+        self.assertIsNotNone(self.term_result.approved_at)
 
-    def test_admin_publication_succeeds_only_after_all_offered_subjects_verified(self):
+    def test_admin_publication_also_succeeds_after_verification(self):
         for entry in (self.math_entry, self.english_entry):
             entry.verified_by = self.it_user
             entry.verified_at = datetime.datetime.now(datetime.timezone.utc)
@@ -422,18 +434,19 @@ class Phase6VerificationTests(TestCase):
         self.term_result.refresh_from_db()
         self.assertTrue(self.term_result.is_published)
 
-    def test_database_blocks_publication_when_student_has_no_sat_scores(self):
+    def test_admin_database_allows_publication_when_student_has_no_sat_scores(self):
         ResultEntry.objects.filter(student=self.student, term=self.term).update(
             ca_score=0, exam_score=0
         )
         self.term_result.approved_by = self.admin_user
         self.term_result.approved_at = datetime.datetime.now(datetime.timezone.utc)
         self.term_result.save(update_fields=["approved_by", "approved_at"])
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+        with transaction.atomic():
+            TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+        self.term_result.refresh_from_db()
+        self.assertTrue(self.term_result.is_published)
 
-    def test_database_blocks_publication_when_an_offered_subject_has_no_entry(self):
+    def test_database_allows_publication_when_an_offered_subject_has_no_entry(self):
         self.math_entry.verified_by = self.it_user
         self.math_entry.verified_at = datetime.datetime.now(datetime.timezone.utc)
         self.math_entry.save(update_fields=["verified_by", "verified_at"])
@@ -441,14 +454,18 @@ class Phase6VerificationTests(TestCase):
         self.term_result.approved_by = self.admin_user
         self.term_result.approved_at = datetime.datetime.now(datetime.timezone.utc)
         self.term_result.save(update_fields=["approved_by", "approved_at"])
-        # Simulate a stale/corrupted summary so the database trigger itself
-        # must enforce the missing offered-subject row rule.
+        # Administrator publication is no longer blocked by the old trigger.
         TermResult.objects.filter(pk=self.term_result.pk).update(is_incomplete=False)
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+        with transaction.atomic():
+            TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+        self.term_result.refresh_from_db()
+        self.assertTrue(self.term_result.is_published)
 
-    def test_database_rejects_direct_publication_transition_with_unverified_subject(self):
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+    def test_database_no_longer_requires_subject_verification_for_publication(self):
+        self.term_result.approved_by = self.admin_user
+        self.term_result.approved_at = datetime.datetime.now(datetime.timezone.utc)
+        self.term_result.save(update_fields=["approved_by", "approved_at"])
+        with transaction.atomic():
+            TermResult.objects.filter(pk=self.term_result.pk).update(is_published=True)
+        self.term_result.refresh_from_db()
+        self.assertTrue(self.term_result.is_published)

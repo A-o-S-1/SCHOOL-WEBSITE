@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Class Result Approval{% endblock %}
+{% block content %}
+<section class="container py-4">
+  <h1>Class result approval</h1>
+  <p><strong>{{ assignment.classroom }}</strong> · {{ assignment.academic_session }}</p>
+  <form method="get" class="mb-3">
+    <label for="term_id">Term</label>
+    <select name="term_id" id="term_id" onchange="this.form.submit()">
+      {% for item in terms %}
+        <option value="{{ item.pk }}" {% if item.pk == term.pk %}selected{% endif %}>{{ item.get_name_display }}</option>
+      {% endfor %}
+    </select>
+  </form>
+  <p>Review the class results below against your handwritten broadsheet before approving publication.</p>
+  <div class="table-responsive">
+    <table class="table table-striped">
+      <thead><tr><th>Student</th><th>Total</th><th>Average</th><th>Position</th><th>Status</th></tr></thead>
+      <tbody>
+      {% for result in summaries %}
+        <tr>
+          <td>{{ result.student.full_name }}</td>
+          <td>{{ result.overall_total|default:"—" }}</td>
+          <td>{{ result.average|default:"—" }}</td>
+          <td>{{ result.position_in_class|default:"—" }}</td>
+          <td>{% if result.is_published %}Published{% else %}Awaiting approval{% endif %}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="5">No result summaries have been generated for this class and term.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p>{{ missing_summary_count }} enrolled student(s) do not yet have a result summary.</p>
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="term_id" value="{{ term.pk }}">
+    <label class="d-block my-3">
+      <input type="checkbox" name="confirm_broadsheet" value="yes" required>
+      I have checked these results against the handwritten broadsheet computation and confirm they are correct.
+    </label>
+    <button type="submit" class="btn btn-primary">Approve and publish this class</button>
+    <a href="{% url 'staff:teacher_dashboard' %}" class="btn btn-secondary">Back</a>
+  </form>
+</section>
+{% endblock %}

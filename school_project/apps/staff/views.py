@@ -7,6 +7,7 @@ from django.db import IntegrityError, transaction
 from django.forms import formset_factory
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse, reverse_lazy
+from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.generic import ListView
 
@@ -84,6 +85,68 @@ def teacher_dashboard(request):
         "teacher": profile,
         "teaching_assignments": teaching_assignments,
         "class_assignments": class_assignments,
+    })
+
+
+@login_required(login_url="staff:teacher_login")
+def class_teacher_publish(request, assignment_id):
+    """Class teacher confirms the term broadsheet against the handwritten copy."""
+    profile = _teacher_profile(request)
+    assignment = get_object_or_404(
+        ClassTeacherAssignment.objects.select_related("academic_session", "classroom"),
+        pk=assignment_id, teacher=profile, is_active=True,
+    )
+    terms = Term.objects.filter(session=assignment.academic_session).order_by("name")
+    term_id = request.POST.get("term_id") or request.GET.get("term_id")
+    term = get_object_or_404(terms, pk=term_id) if term_id else (
+        terms.filter(is_current=True).first() or terms.first()
+    )
+    if term is None:
+        messages.error(request, "No terms are configured for this class session.")
+        return redirect("staff:teacher_dashboard")
+
+    enrollments = StudentEnrollment.objects.filter(
+        academic_session=assignment.academic_session,
+        classroom=assignment.classroom,
+        status__in=("active", "completed"),
+    ).select_related("student").order_by("student__last_name", "student__first_name")
+    student_ids = list(enrollments.values_list("student_id", flat=True))
+    summaries = list(TermResult.objects.filter(
+        term=term, student_id__in=student_ids
+    ).select_related("student").order_by("student__last_name", "student__first_name"))
+
+    if request.method == "POST":
+        if request.POST.get("confirm_broadsheet") != "yes":
+            messages.error(request, "Confirm that you checked the results against the handwritten broadsheet.")
+        else:
+            approved_at = timezone.now()
+            count = 0
+            with transaction.atomic():
+                locked = list(TermResult.objects.select_for_update().filter(
+                    pk__in=[row.pk for row in summaries]
+                ).order_by("pk"))
+                for result in locked:
+                    result.is_published = True
+                    result.is_blocked = False
+                    result.approved_by = request.user
+                    result.approved_at = approved_at
+                    result.save(update_fields=[
+                        "is_published", "is_blocked", "approved_by", "approved_at", "generated_at"
+                    ])
+                    count += 1
+            messages.success(request, f"Broadsheet confirmed. Published {count} result(s) for {assignment.classroom}.")
+            return redirect("staff:teacher_dashboard")
+
+    entries = ResultEntry.objects.filter(
+        term=term, student_id__in=student_ids
+    ).select_related("student", "subject").order_by("student__last_name", "subject__name")
+    return render(request, "staff/class_teacher_publish.html", {
+        "assignment": assignment,
+        "terms": terms,
+        "term": term,
+        "summaries": summaries,
+        "entries": entries,
+        "missing_summary_count": max(0, len(student_ids) - len(summaries)),
     })
 
 

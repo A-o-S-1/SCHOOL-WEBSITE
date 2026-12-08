@@ -748,10 +748,6 @@ class TermResult(models.Model):
 
     def clean(self):
         super().clean()
-        if self.is_published and self.is_incomplete:
-            raise ValidationError(
-                "An incomplete term result cannot be published or finalised."
-            )
         if bool(self.approved_by_id) != bool(self.approved_at):
             raise ValidationError(
                 "A result approval must record both the approving administrator and timestamp."

@@ -1,0 +1,29 @@
+Version 3 streamlined approval - follow-up fix
+
+Why this is needed:
+Migration 0012 installed a separate database trigger named
+incomplete_term_result_insert / incomplete_term_result_update (SQLite), or
+incomplete_term_result_publication (PostgreSQL). Migration 0027 removed the
+verification gate but did not remove this older completeness gate. It was the
+cause of the two full-suite failures reported after migration 0027.
+
+Files in this overlay:
+- apps/results/migrations/0028_remove_incomplete_publication_gate.py
+- apps/results/tests.py (updates the obsolete test to match the new policy)
+
+Apply:
+1. Extract over the existing school_project folder, replacing files.
+2. Run: python manage.py migrate
+3. Run: python manage.py check
+4. Run: python manage.py test apps.results.tests.Phase2SubjectAllocationTests.test_incomplete_term_result_can_be_published_by_authorised_approval
+5. Run: python manage.py test apps.results.tests.StaffPrintViewTests
+6. Run: python manage.py test
+
+Migration 0028 removes only the old database-level prohibition on publishing
+incomplete results. It does not delete result data, change scores, or remove
+the is_incomplete indicator. The administrator's explicit publish action
+remains the approval decision. Keep unpublished/blocked status handling as
+configured by the existing admin workflow.
+
+Do not deploy until the local full test suite passes. Production migration
+0028 must run after 0027.
