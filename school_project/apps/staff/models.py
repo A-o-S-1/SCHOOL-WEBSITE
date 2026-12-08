@@ -163,6 +163,10 @@ class ClassTeacherAssignment(models.Model):
     classroom = models.ForeignKey(
         "results.ClassRoom", on_delete=models.PROTECT, related_name="class_teacher_assignments"
     )
+    contact_phone = models.CharField(
+        max_length=30, blank=True,
+        help_text="Phone number printed on this class's student result sheets.",
+    )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

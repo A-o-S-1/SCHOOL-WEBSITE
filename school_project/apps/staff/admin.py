@@ -49,7 +49,7 @@ class TeachingAssignmentAdmin(admin.ModelAdmin):
 
 @admin.register(ClassTeacherAssignment)
 class ClassTeacherAssignmentAdmin(admin.ModelAdmin):
-    list_display = ("teacher", "academic_session", "classroom", "is_active")
+    list_display = ("teacher", "academic_session", "classroom", "contact_phone", "is_active")
     list_filter = ("academic_session", "classroom", "is_active")
-    search_fields = ("teacher__full_name", "classroom__name")
+    search_fields = ("teacher__full_name", "classroom__name", "contact_phone")
     autocomplete_fields = ("teacher", "classroom")

@@ -1278,6 +1278,7 @@ class StaffResultPrintView(View):
             "result_entries": result_entries,
             "psychomotor_ratings": psychomotor_ratings,
             "class_teacher": class_teacher_assignment.teacher if class_teacher_assignment else None,
+            "class_teacher_phone": class_teacher_assignment.contact_phone if class_teacher_assignment else "",
             "psychomotor_print_skills": PSYCHOMOTOR_PRINT_SKILLS,
             "behavioural_print_items": BEHAVIOURAL_PRINT_ITEMS,
         })
@@ -1360,6 +1361,7 @@ class StaffClassResultsPrintView(View):
                 "result_entries": entries_by_student.get(student.id, []),
                 "psychomotor_ratings": ratings_by_student.get(student.id, []),
                 "class_teacher": class_teacher,
+                "class_teacher_phone": class_teacher_assignment.contact_phone if class_teacher_assignment else "",
                 "psychomotor_print_skills": PSYCHOMOTOR_PRINT_SKILLS,
                 "behavioural_print_items": BEHAVIOURAL_PRINT_ITEMS,
             })

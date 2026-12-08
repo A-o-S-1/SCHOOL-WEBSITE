@@ -27,7 +27,7 @@ class SingletonAdminMixin:
 class SchoolInfoAdmin(SingletonAdminMixin, admin.ModelAdmin):
     fieldsets = (
         ("Identity", {"fields": ("school_name", "tagline", "address")}),
-        ("Contact", {"fields": ("main_office_phone", "admissions_phone", "emergency_phone", "email")}),
+        ("Contact", {"fields": ("main_office_phone", "admissions_phone", "emergency_phone", "principal_phone", "email")}),
         ("Social Links", {"fields": ("facebook_url", "twitter_url", "instagram_url", "youtube_url")}),
         ("Result Portal", {"fields": ("result_portal_url",)}),
     )

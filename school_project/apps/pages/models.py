@@ -24,6 +24,7 @@ class SchoolInfo(models.Model):
     main_office_phone = models.CharField(max_length=30, blank=True)
     admissions_phone = models.CharField(max_length=30, blank=True)
     emergency_phone = models.CharField(max_length=30, blank=True)
+    principal_phone = models.CharField(max_length=30, blank=True, help_text="Phone number printed below the Principal's signature on student results.")
     email = models.EmailField(blank=True)
 
     facebook_url = models.URLField(blank=True)

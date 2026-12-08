@@ -98,9 +98,15 @@
 
             <div class="result-remarks">
                 <p><strong>Form/Class Teacher:</strong> {% if class_teacher %}{{ class_teacher.full_name }}{% else %}—{% endif %}</p>
-                <p class="result-teacher-phone"><strong>Form/Class Teacher's Phone Number:</strong> <span></span></p>
-                <p><strong>Class Teacher's Remark:</strong> {{ term_result.class_teacher_remark|default:"—" }}</p>
-                <p><strong>Administrator's Remark:</strong> {{ term_result.administrator_remark|default:"—" }}</p>
+                <p class="result-teacher-phone"><strong>Form/Class Teacher's Phone Number:</strong> {{ class_teacher_phone|default:"—" }}</p>
+                <div class="result-remark-writing">
+                    <strong>Class Teacher's Remark:</strong>
+                    <div class="result-remark-lines" aria-label="Three lines for the class teacher's handwritten remark"><span></span><span></span><span></span></div>
+                </div>
+                <div class="result-remark-writing">
+                    <strong>Administrator's Remark:</strong>
+                    <div class="result-remark-lines" aria-label="Three lines for the administrator's handwritten remark"><span></span><span></span><span></span></div>
+                </div>
                 {% if term_result.term.next_term_fees %}
                 <p><strong>Next Term Fees:</strong> ₦{{ term_result.term.next_term_fees }}</p>
                 {% endif %}
@@ -113,6 +119,7 @@
                     <div style="height:42px;border-bottom:1px solid #222;"></div>
                     <p style="margin:6px 0 0;"><strong>ABANG LUCY A.</strong></p>
                     <p style="margin:0;font-size:0.9em;">Principal's Signature</p>
+                    <p class="principal-phone"><strong>Phone:</strong> {{ school_info.principal_phone|default:"—" }}</p>
                 </div>
             </div>
         </div>

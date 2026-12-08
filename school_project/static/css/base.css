@@ -957,6 +957,11 @@ input[name="website"] {
     font-size: 0.92rem;
 }
 .result-remarks p { margin: 0 0 0.6rem; }
+.result-remark-writing { margin: 0 0 1rem; line-height: 2; }
+.result-remark-writing > strong { display: block; margin-bottom: 0.15rem; }
+.result-remark-lines { display: grid; grid-template-rows: repeat(3, 1.8em); }
+.result-remark-lines span { display: block; border-bottom: 1px solid #777; }
+.principal-phone { margin: 3px 0 0; font-size: 0.82em; }
 
 .result-actions {
     max-width: 900px;
