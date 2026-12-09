@@ -135,7 +135,7 @@ class TeachingAssignment(models.Model):
                     )
                 elif expected_level == "junior" and self.subject.track:
                     errors["subject"] = "Junior Secondary subjects must not have a senior track."
-                elif expected_level == "senior":
+                elif expected_level == "senior" and self.classroom.level.lower() != "ss3":
                     from apps.academics.models import SENIOR_SUBJECT_TRACKS_BY_ARM
                     expected_track = SENIOR_SUBJECT_TRACKS_BY_ARM.get(self.classroom.arm.strip().upper(), {}).get(self.subject.name)
                     if not expected_track or self.subject.track != expected_track:

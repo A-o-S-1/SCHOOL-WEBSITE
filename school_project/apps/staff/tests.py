@@ -461,3 +461,98 @@ class OnlineScoreEntryTests(TestCase):
             with transaction.atomic():
                 ResultEntryAudit.objects.filter(pk=audit.pk).update(new_ca_score=11)
 
+
+
+class SS3CombinedSubjectEntryTests(TestCase):
+    """SS3 subject offerings are discovered from positive score entry."""
+
+    @classmethod
+    def setUpTestData(cls):
+        from apps.results.models import Student, StudentEnrollment, Term
+        cls.session = AcademicSession.objects.create(
+            label="2028/2029", start_date=datetime.date(2028, 9, 1),
+            end_date=datetime.date(2029, 7, 31), is_current=True,
+        )
+        cls.term = Term.objects.create(session=cls.session, name="first", is_current=True)
+        cls.classroom = ClassRoom.objects.create(name="SS3A", level="ss3", arm="A")
+        department = Department.objects.create(name="SS3 Combined Catalogue Tests")
+        cls.economics = Subject.objects.create(
+            name="Economics", department=department, level="senior", track="arts"
+        )
+        cls.biology = Subject.objects.create(
+            name="Biology", department=department, level="senior", track="science"
+        )
+        cls.teacher_user = User.objects.create_user(
+            username="ss3-score-teacher", password="Strong-pass-123"
+        )
+        cls.teacher = StaffMember.objects.create(
+            full_name="SS3 Score Teacher", role_title="Teacher", category="teaching",
+            user=cls.teacher_user,
+        )
+        cls.teacher_user.groups.add(Group.objects.get_or_create(name="Teachers")[0])
+        cls.assignment = TeachingAssignment.objects.create(
+            teacher=cls.teacher, academic_session=cls.session,
+            classroom=cls.classroom, subject=cls.economics,
+        )
+        cls.student = Student.objects.create(first_name="SS3", last_name="Learner")
+        cls.enrollment = StudentEnrollment.objects.create(
+            student=cls.student, academic_session=cls.session, classroom=cls.classroom,
+            admission_number="MDSS3A001", sequence=1, enrollment_type="new", status="active",
+        )
+
+    def _payload(self, ca="18", exam="52"):
+        return {
+            "term_id": str(self.term.pk),
+            "scores-TOTAL_FORMS": "1",
+            "scores-INITIAL_FORMS": "0",
+            "scores-MIN_NUM_FORMS": "0",
+            "scores-MAX_NUM_FORMS": "500",
+            "scores-0-student_id": str(self.student.pk),
+            "scores-0-ca_score": ca,
+            "scores-0-exam_score": exam,
+        }
+
+    def test_ss3_enrollment_does_not_preallocate_one_discipline(self):
+        from apps.results.models import EnrollmentSubjectOffering
+        from apps.results.services import allocate_enrollment_subjects, phase2_subject_names_for_classroom
+        self.assertEqual(len(phase2_subject_names_for_classroom(self.classroom)), 20)
+        self.assertEqual(allocate_enrollment_subjects(self.enrollment), [])
+        self.assertFalse(EnrollmentSubjectOffering.objects.filter(enrollment=self.enrollment).exists())
+
+    def test_humanities_subject_assignment_is_allowed_in_combined_ss3(self):
+        self.assertEqual(self.assignment.subject, self.economics)
+        self.assertTrue(self.assignment.is_active)
+
+    def test_positive_score_automatically_identifies_subject_offered(self):
+        from apps.results.models import EnrollmentSubjectOffering, ResultEntry, TermResult
+        self.client.login(username="ss3-score-teacher", password="Strong-pass-123")
+        response = self.client.post(
+            reverse("staff:teacher_score_entry", args=[self.assignment.pk]), self._payload()
+        )
+        self.assertEqual(response.status_code, 302)
+        offering = EnrollmentSubjectOffering.objects.get(
+            enrollment=self.enrollment, subject=self.economics
+        )
+        self.assertEqual(offering.status, "offered")
+        entry = ResultEntry.objects.get(
+            student=self.student, term=self.term, subject=self.economics
+        )
+        self.assertEqual(entry.total_score, 70)
+        summary = TermResult.objects.get(student=self.student, term=self.term)
+        self.assertEqual(float(summary.average), 70.0)
+        self.assertFalse(summary.is_incomplete)
+
+    def test_zero_zero_does_not_create_an_ss3_subject_offering(self):
+        from apps.results.models import EnrollmentSubjectOffering, ResultEntry
+        self.client.login(username="ss3-score-teacher", password="Strong-pass-123")
+        response = self.client.post(
+            reverse("staff:teacher_score_entry", args=[self.assignment.pk]),
+            self._payload(ca="0", exam="0"),
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(EnrollmentSubjectOffering.objects.filter(
+            enrollment=self.enrollment, subject=self.economics
+        ).exists())
+        self.assertFalse(ResultEntry.objects.filter(
+            student=self.student, term=self.term, subject=self.economics
+        ).exists())

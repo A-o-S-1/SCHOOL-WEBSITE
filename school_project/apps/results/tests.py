@@ -1222,14 +1222,18 @@ class Phase2SubjectAllocationTests(TestCase):
             )
 
     def test_science_and_humanities_receive_distinct_subject_sets(self):
-        for classroom in (self.ss1a, self.ss2a, self.ss3a):
+        for classroom in (self.ss1a, self.ss2a):
             _, science = self._allocate(classroom)
             self.assertEqual(len(science), 13)
             self.assertNotIn("Literature", {offering.subject.name for offering in science})
-        for classroom in (self.ss1b, self.ss2b, self.ss3b):
+        for classroom in (self.ss1b, self.ss2b):
             _, humanities = self._allocate(classroom)
             self.assertEqual(len(humanities), 14)
             self.assertIn("Literature", {offering.subject.name for offering in humanities})
+        for classroom in (self.ss3a, self.ss3b, self.ss3c):
+            enrollment, offerings = self._allocate(classroom)
+            self.assertEqual(offerings, [])
+            self.assertFalse(enrollment.subject_offerings.exists())
 
     def test_phase2_catalogue_names_and_exact_elective_tracks(self):
         from apps.academics.models import Subject
@@ -1315,7 +1319,7 @@ class Phase2SubjectAllocationTests(TestCase):
         from apps.results import services
         from apps.results.models import Student, StudentEnrollment
 
-        for classroom in (self.ss1c, self.ss2c, self.ss3c):
+        for classroom in (self.ss1c, self.ss2c):
             student = Student.objects.create(
                 school_student_id=f"{classroom.name}-STUDENT",
                 first_name="Business",
@@ -1329,6 +1333,16 @@ class Phase2SubjectAllocationTests(TestCase):
             with self.assertRaises(ValidationError):
                 services.allocate_enrollment_subjects(enrollment)
             self.assertFalse(enrollment.subject_offerings.exists())
+
+
+    def test_ss3_catalogue_combines_all_twenty_senior_subjects(self):
+        from apps.results.services import phase2_subject_names_for_classroom
+        expected = set(phase2_subject_names_for_classroom(self.ss1a)) | set(
+            phase2_subject_names_for_classroom(self.ss1b)
+        )
+        self.assertEqual(len(expected), 20)
+        for classroom in (self.ss3a, self.ss3b, self.ss3c):
+            self.assertEqual(set(phase2_subject_names_for_classroom(classroom)), expected)
 
     def test_duplicate_offering_and_not_offered_status_are_preserved(self):
         from django.core.exceptions import ValidationError

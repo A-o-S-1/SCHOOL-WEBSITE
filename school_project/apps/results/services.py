@@ -181,9 +181,11 @@ def classroom_name_to_code(classroom):
 
 
 def phase2_subject_names_for_classroom(classroom):
-    """Return the exact Phase 2 catalogue names for a supported class/arm."""
+    """Return the approved catalogue; SS3 uses the combined senior catalogue."""
     level = classroom.level.lower()
     arm = classroom.arm.strip().upper()
+    if level == "ss3":
+        return list(dict.fromkeys(SCIENCE_PHASE2_SUBJECTS + HUMANITIES_PHASE2_SUBJECTS))
     if level.startswith("jss") and arm in {"A", "B", "C"}:
         return JUNIOR_PHASE2_SUBJECTS
     if level.startswith("jss"):
@@ -227,8 +229,15 @@ def _resolve_phase2_subjects(classroom):
 
 @transaction.atomic
 def allocate_enrollment_subjects(enrollment):
-    """Allocate subjects once for an enrollment and never rewrite existing rows."""
+    """Allocate fixed catalogues; SS3 offerings are inferred from entered scores."""
     from .models import EnrollmentSubjectOffering
+
+    if enrollment.classroom.level.lower() == "ss3":
+        # Do not pre-allocate all 20 subjects. Score entry creates an offering
+        # only when at least one component score is greater than zero.
+        return list(EnrollmentSubjectOffering.objects.filter(
+            enrollment=enrollment
+        ).select_related("subject"))
 
     existing = EnrollmentSubjectOffering.objects.filter(
         enrollment=enrollment
@@ -262,8 +271,8 @@ def allocate_enrollment_subjects(enrollment):
 
 @transaction.atomic
 def allocate_enrollments_subjects_bulk(enrollments, classroom):
-    """Allocate subjects in bulk for enrollments lacking offerings, preserving existing rows."""
-    if not enrollments:
+    """Allocate fixed catalogues in bulk; SS3 is score-inferred."""
+    if not enrollments or classroom.level.lower() == "ss3":
         return 0
 
     for enrollment in enrollments:
@@ -526,8 +535,8 @@ def eligible_result_entries(student, term):
     enrollment = StudentEnrollment.objects.filter(
         student=student,
         academic_session=term.session,
-    ).first()
-    if enrollment is None:
+    ).select_related("classroom").first()
+    if enrollment is None or enrollment.classroom.level.lower() == "ss3":
         return entries
     offerings_exist = EnrollmentSubjectOffering.objects.filter(
         enrollment=enrollment
@@ -551,6 +560,12 @@ def result_verification_readiness(student, term):
     ).first()
     if enrollment is None:
         return False, ["No enrolment exists for this student in the selected session."]
+
+    if enrollment.classroom.level.lower() == "ss3":
+        entries = ResultEntry.objects.filter(student=student, term=term).filter(
+            Q(ca_score__gt=0) | Q(exam_score__gt=0)
+        )
+        return (entries.exists(), [] if entries.exists() else ["No examination scores recorded for this student."])
 
     offerings_exist = EnrollmentSubjectOffering.objects.filter(
         enrollment=enrollment
@@ -612,7 +627,9 @@ def recalculate_term_result_totals(student, term):
         student=student, academic_session=term.session
     ).first()
     missing_offered_subjects = False
-    if enrollment and EnrollmentSubjectOffering.objects.filter(enrollment=enrollment).exists():
+    if enrollment and enrollment.classroom.level.lower() == "ss3":
+        missing_offered_subjects = False
+    elif enrollment and EnrollmentSubjectOffering.objects.filter(enrollment=enrollment).exists():
         offered_ids = set(EnrollmentSubjectOffering.objects.filter(
             enrollment=enrollment, status="offered"
         ).values_list("subject_id", flat=True))
@@ -661,6 +678,10 @@ def recalculate_term_result_totals_bulk(students, term):
     if any(row.is_published for row in summaries):
         raise ValidationError("Published term results cannot be recalculated.")
 
+    ss3_student_ids = set(StudentEnrollment.objects.filter(
+        academic_session=term.session, student_id__in=student_ids,
+        classroom__level="ss3",
+    ).values_list("student_id", flat=True))
     enrollment_has_offerings = EnrollmentSubjectOffering.objects.filter(
         enrollment__academic_session=term.session,
         enrollment__student_id=OuterRef("student_id"),
@@ -676,7 +697,7 @@ def recalculate_term_result_totals_bulk(students, term):
         _has_offerings=Exists(enrollment_has_offerings),
         _is_offered=Exists(matching_offered_subject),
     ).filter(
-        (Q(_has_offerings=False) | Q(_is_offered=True))
+        (Q(student_id__in=ss3_student_ids) | Q(_has_offerings=False) | Q(_is_offered=True))
         & (Q(ca_score__gt=0) | Q(exam_score__gt=0))
     )
     score_totals = {row["student_id"]: row for row in eligible_entries.values(
@@ -720,7 +741,8 @@ def recalculate_term_result_totals_bulk(students, term):
         total = aggregate.get("total") or 0
         offered_ids = offered_subjects_by_student.get(summary.student_id, set())
         missing_offered_subjects = (
-            summary.student_id in has_offerings
+            summary.student_id not in ss3_student_ids
+            and summary.student_id in has_offerings
             and bool(offered_ids - recorded_subjects_by_student.get(summary.student_id, set()))
         )
         incomplete = count == 0 or missing_offered_subjects

@@ -472,6 +472,14 @@ class EnrollmentSubjectOffering(models.Model):
                 raise ValidationError("Junior Secondary subjects must not have a senior track.")
             return
 
+        if classroom.level.lower() == "ss3":
+            from apps.results.services import phase2_subject_names_for_classroom
+            if subject_name not in phase2_subject_names_for_classroom(classroom):
+                raise ValidationError("This subject is not in the combined SS3 senior catalogue.")
+            if not self.subject.track:
+                raise ValidationError("SS3 senior subjects must retain their catalogue track.")
+            return
+
         arm = classroom.arm.strip().upper()
         expected_track = SENIOR_SUBJECT_TRACKS_BY_ARM.get(arm, {}).get(subject_name)
         if expected_track is None:
@@ -652,7 +660,13 @@ class ResultEntry(models.Model):
                 offerings_exist = EnrollmentSubjectOffering.objects.filter(
                     enrollment=enrollment
                 ).exists()
-                if offerings_exist:
+                if enrollment.classroom.level.lower() == "ss3":
+                    offering = EnrollmentSubjectOffering.objects.filter(
+                        enrollment=enrollment, subject_id=self.subject_id, status="offered"
+                    ).first()
+                    if not offering:
+                        raise ValidationError({"subject": "This SS3 subject must be identified by a recorded score before saving a result row."})
+                elif offerings_exist:
                     offering = EnrollmentSubjectOffering.objects.filter(
                         enrollment=enrollment,
                         subject_id=self.subject_id,

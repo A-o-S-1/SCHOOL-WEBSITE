@@ -217,12 +217,17 @@ def _score_roster(assignment, term):
     enrollments = StudentEnrollment.objects.filter(
         **enrollment_filters
     ).select_related("student").order_by("student__last_name", "student__first_name")
-    offered_ids = EnrollmentSubjectOffering.objects.filter(
-        enrollment__in=enrollments,
-        subject=assignment.subject,
-        status="offered",
-    ).values_list("enrollment_id", flat=True)
-    offered_enrollments = list(enrollments.filter(pk__in=offered_ids))
+    if assignment.classroom.level.lower() == "ss3":
+        # Every SS3 student appears for every assigned senior subject. Their
+        # actual subject combination is inferred from the scores entered.
+        offered_enrollments = list(enrollments)
+    else:
+        offered_ids = EnrollmentSubjectOffering.objects.filter(
+            enrollment__in=enrollments,
+            subject=assignment.subject,
+            status="offered",
+        ).values_list("enrollment_id", flat=True)
+        offered_enrollments = list(enrollments.filter(pk__in=offered_ids))
     published_student_ids = set(TermResult.objects.filter(
         term=term,
         student_id__in=[row.student_id for row in offered_enrollments],
@@ -286,7 +291,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             locked_enrollment_filters["student__is_active"] = True
                         locked_enrollments = list(StudentEnrollment.objects.select_for_update().filter(
                             **locked_enrollment_filters
-                        ).select_related("student").order_by("student_id"))
+                        ).select_related("student", "classroom").order_by("student_id"))
                         current_roster, _ = _score_roster(assignment, term)
                         current_ids = {row.student_id for row in current_roster}
                         if current_ids != expected_ids:
@@ -316,6 +321,13 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             term=term, subject=assignment.subject, student_id__in=expected_ids
                         ).order_by("student_id")}
                         enrollment_by_student = {row.student_id: row for row in locked_enrollments}
+                        existing_ss3_offerings = {
+                            row.enrollment_id: row
+                            for row in EnrollmentSubjectOffering.objects.filter(
+                                enrollment__in=locked_enrollments,
+                                subject=assignment.subject,
+                            )
+                        } if assignment.classroom.level.lower() == "ss3" else {}
                         changed_entries, audit_events, new_entries, updated_entries, invalidation_events = [], [], [], [], []
                         for form in formset.forms:
                             data = form.cleaned_data
@@ -323,10 +335,32 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                             student_id = data["student_id"]
                             entry = existing_entries.get(student_id)
                             if ca is None and exam is None:
-                                # Persist an explicit 0/0 row so the offered
-                                # subject is recorded as NOT SAT. An absent row
-                                # means the subject's status has not been entered.
                                 ca, exam = 0, 0
+                            enrollment = enrollment_by_student[student_id]
+                            is_ss3 = enrollment.classroom.level.lower() == "ss3"
+                            existing_offering = existing_ss3_offerings.get(enrollment.pk) if is_ss3 else None
+                            has_score = ca > 0 or exam > 0
+                            if is_ss3 and not existing_offering and not has_score:
+                                # A blank/0-0 row cannot identify a subject the
+                                # student offers. Do not create a false offering.
+                                continue
+                            if is_ss3 and existing_offering and existing_offering.status != "offered":
+                                if not has_score:
+                                    continue
+                                existing_offering.status = "offered"
+                                existing_offering.save(update_fields=["status", "updated_at"])
+                            if is_ss3 and not existing_offering:
+                                if TermResult.objects.filter(
+                                    student_id=student_id, term__session=term.session,
+                                    is_published=True,
+                                ).exists():
+                                    raise ValidationError(
+                                        f"Cannot add {assignment.subject.name} to {enrollment.student.full_name}: a result for this session has already been published. Reopen the published result first."
+                                    )
+                                existing_ss3_offerings[enrollment.pk] = EnrollmentSubjectOffering.objects.create(
+                                    enrollment=enrollment, subject=assignment.subject,
+                                    status="offered",
+                                )
                             if entry is None:
                                 entry = ResultEntry(
                                     student_id=student_id, term=term, subject=assignment.subject,
