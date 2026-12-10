@@ -2,7 +2,7 @@
 
 A modern, cloud-based School Management System designed to simplify student administration, academic records, teacher management, subject allocation, online score entry, result verification and academic result publication.
 
-**Designed and Developed by [YOUR STARTUP NAME]**
+**Designed and Developed by ROOM17 Ltd.**
 
 ---
 
@@ -249,9 +249,9 @@ https://mater-domini-school.onrender.com
 
 ## Developer
 
-**Developed by:** [YOUR STARTUP NAME]  
-**Website:** [YOUR STARTUP WEBSITE]  
-**Email:** [YOUR BUSINESS EMAIL]
+**Developed by:** ROOM17 Ltd.  
+**Website:**   
+**Email:**
 
 We develop digital solutions that help educational institutions streamline administration, improve academic record management and embrace technology-driven school operations.
 
@@ -261,6 +261,6 @@ We develop digital solutions that help educational institutions streamline admin
 
 © 2026 Mater Domini Schools. All rights reserved.
 
-Software design and development by [YOUR STARTUP NAME].
+Software design and development by ROOM17 Ltd.
 
 The software and its underlying implementation remain subject to the applicable ownership, licensing and contractual arrangements between the developer and the school.
