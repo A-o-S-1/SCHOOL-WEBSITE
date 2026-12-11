@@ -56,10 +56,10 @@
       <li>Enter CA (0–30) and Examination (0–70) for each student.</li>
       <li>Both fields must be entered together. Leave both blank to save that student later.</li>
       <li>Zero is a valid score. Not Offered students are excluded automatically.</li>
-      <li>Saving recalculates term totals but does not publish or finalise results.</li>
-      <li>Published student results are locked and cannot be edited here.</li>
+      <li>Saving recalculates term totals, averages and positions. Existing publication status is preserved.</li>
+      <li>Authorised staff may correct existing CA and Examination scores after publication; new subject results cannot be added after publication.</li>
     </ul>
-    <p style="margin:.75rem 0 0;">Students with published results skipped: {{ published_count }}. Students excluded because the subject is not explicitly Offered: {{ excluded_count }}.</p>
+    <p style="margin:.75rem 0 0;">Published results included for authorised score corrections: {{ published_count }}. Students excluded because the subject is not explicitly Offered: {{ excluded_count }}.</p>
   </div>
 
   {% if rows %}
@@ -90,7 +90,7 @@
     </div>
   </form>
   {% else %}
-    <p>No editable students are available for this class, subject and term. Check that the students have an eligible enrolment for this session and this subject is marked Offered.</p>
+    <p>No eligible students are available for this class, subject and term. Check that the students have an eligible enrolment for this session and this subject is marked Offered.</p>
   {% endif %}
 </section>
 {% endblock %}

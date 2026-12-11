@@ -506,6 +506,11 @@ class TermResultAdmin(admin.ModelAdmin):
         if self._deny_approval_action(request):
             return
         locked = list(queryset.select_for_update().select_related("student", "term").order_by("pk"))
+        # Calculate whole-class positions before publishing. This also ensures
+        # classes using the combined SS3 subject catalogue are not released
+        # with blank positions simply because the ranking action was skipped.
+        for term in {row.term for row in locked}:
+            services.recalculate_positions_for_term(term)
         published = 0
         already_published = 0
         for row in locked:

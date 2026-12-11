@@ -357,6 +357,36 @@ class OnlineScoreEntryTests(TestCase):
         self.assertEqual(audit.actor, admin_user)
         self.assertEqual(audit.source, "admin")
 
+    def test_published_existing_scores_can_be_corrected_and_rankings_recalculated(self):
+        from apps.results.models import ResultEntry, ResultEntryAudit, TermResult
+        self.client.login(username="score-teacher", password="Strong-pass-123")
+        entry = ResultEntry.objects.create(
+            student=self.student, term=self.term, subject=self.subject,
+            ca_score=10, exam_score=40,
+        )
+        summary = TermResult.objects.create(
+            student=self.student, term=self.term, overall_total=50, average=50,
+            is_published=True, position_in_class="1st out of 1",
+        )
+
+        response = self.client.post(
+            reverse("staff:teacher_score_entry", args=[self.assignment.pk]),
+            self._score_payload(ca="20", exam="60"),
+        )
+        self.assertEqual(response.status_code, 302)
+        entry.refresh_from_db()
+        summary.refresh_from_db()
+        self.assertEqual(entry.ca_score, 20)
+        self.assertEqual(entry.exam_score, 60)
+        self.assertEqual(summary.overall_total, 80)
+        self.assertEqual(summary.average, 80)
+        self.assertTrue(summary.is_published)
+        audit = ResultEntryAudit.objects.get(result_entry=entry)
+        self.assertEqual(audit.previous_ca_score, 10)
+        self.assertEqual(audit.previous_exam_score, 40)
+        self.assertEqual(audit.new_ca_score, 20)
+        self.assertEqual(audit.new_exam_score, 60)
+
     def test_score_update_records_previous_values(self):
         from apps.results.models import ResultEntry, ResultEntryAudit
         self.client.login(username="score-teacher", password="Strong-pass-123")

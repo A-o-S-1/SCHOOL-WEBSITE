@@ -1674,7 +1674,7 @@ class Phase2SubjectAllocationTests(TestCase):
         from apps.results.models import ResultEntry, Term, TermResult
 
         original_enrollment, original_offerings = self._allocate(self.jss1a)
-        destination_enrollment, _ = self._allocate(self.jss1a)
+        destination_enrollment, destination_offerings = self._allocate(self.jss1a)
         published_term = Term.objects.create(session=self.session, name="first")
         unpublished_term = Term.objects.create(session=self.session, name="second")
         entry = ResultEntry.objects.create(
@@ -1704,6 +1704,17 @@ class Phase2SubjectAllocationTests(TestCase):
             with transaction.atomic():
                 ResultEntry.objects.filter(pk=entry.pk).update(term=unpublished_term)
 
+        with self.assertRaises(ValidationError):
+            entry.refresh_from_db()
+            entry.subject = destination_offerings[1].subject
+            entry.save()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ResultEntry.objects.filter(pk=entry.pk).update(
+                    subject_id=destination_offerings[1].subject_id
+                )
+
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
                 with connection.cursor() as cursor:
@@ -1715,6 +1726,61 @@ class Phase2SubjectAllocationTests(TestCase):
         persisted = ResultEntry.objects.get(pk=entry.pk)
         self.assertEqual(persisted.student_id, original_enrollment.student_id)
         self.assertEqual(persisted.term_id, published_term.pk)
+
+    def test_published_term_result_student_and_term_associations_are_immutable(self):
+        from django.core.exceptions import ValidationError
+        from django.db import IntegrityError, transaction
+        from apps.results.models import Student, Term, TermResult
+
+        enrollment, _ = self._allocate(self.jss1a)
+        other_enrollment, _ = self._allocate(self.jss1a)
+        published_term = Term.objects.create(session=self.session, name="first")
+        other_term = Term.objects.create(session=self.session, name="second")
+        summary = TermResult.objects.create(
+            student=enrollment.student, term=published_term, is_published=True,
+        )
+
+        summary.student = other_enrollment.student
+        with self.assertRaises(ValidationError):
+            summary.save()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TermResult.objects.filter(pk=summary.pk).update(term=other_term)
+
+        persisted = TermResult.objects.get(pk=summary.pk)
+        self.assertEqual(persisted.student_id, enrollment.student_id)
+        self.assertEqual(persisted.term_id, published_term.pk)
+
+    def test_published_result_scores_can_be_corrected_without_reopening(self):
+        from apps.results.models import ResultEntry, Term, TermResult
+        from django.db import connection
+
+        enrollment, offerings = self._allocate(self.jss1a)
+        term = Term.objects.create(session=self.session, name="first")
+        entry = ResultEntry.objects.create(
+            student=enrollment.student, term=term, subject=offerings[0].subject,
+            ca_score=10, exam_score=20,
+        )
+        TermResult.objects.create(
+            student=enrollment.student, term=term, is_published=True,
+        )
+
+        entry.ca_score = 18
+        entry.exam_score = 55
+        entry.save()
+        entry.refresh_from_db()
+        self.assertEqual(entry.ca_score, 18)
+        self.assertEqual(entry.exam_score, 55)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE results_resultentry SET ca_score=%s WHERE id=%s",
+                [19, entry.pk],
+            )
+        entry.refresh_from_db()
+        self.assertEqual(entry.ca_score, 19)
+        self.assertTrue(TermResult.objects.get(student=enrollment.student, term=term).is_published)
 
     def test_direct_sql_rejects_cross_arm_offering_and_published_score_entry(self):
         from django.db import connection, IntegrityError, transaction
@@ -2574,6 +2640,113 @@ class RecalculatePositionsServiceTests(TestCase):
         term_result = TermResult.objects.get(student=student, term=term)
         self.assertFalse(term_result.position_in_class)
         self.assertFalse(ResultEntry.objects.get(student=student, term=term).position_in_subject)
+
+    def test_published_ss3_results_with_blank_positions_are_repaired(self):
+        from apps.results import services
+        from apps.results.models import (
+            EnrollmentSubjectOffering, ResultEntry, StudentEnrollment, TermResult,
+        )
+
+        session = AcademicSession.objects.create(
+            label="2026/2027", start_date=datetime.date(2026, 9, 1),
+            end_date=datetime.date(2027, 7, 31), is_current=True,
+        )
+        term = Term.objects.create(session=session, name="first", is_current=True)
+        classroom = ClassRoom.objects.create(name="SS3A", level="ss3", arm="A")
+        department = Department.objects.create(name="SS3 Published Ranking")
+        subject = Subject.objects.create(
+            name="English Studies", department=department, level="senior", track="core"
+        )
+        students = [
+            Student.objects.create(first_name="SS3", last_name="Top", admission_number="SS3-RANK-001"),
+            Student.objects.create(first_name="SS3", last_name="Next", admission_number="SS3-RANK-002"),
+        ]
+        for index, student in enumerate(students, start=1):
+            enrollment = StudentEnrollment.objects.create(
+                student=student, academic_session=session, classroom=classroom,
+                admission_number=f"SS3RANK{index:03d}", sequence=index,
+            )
+            EnrollmentSubjectOffering.objects.create(
+                enrollment=enrollment, subject=subject, status="offered",
+            )
+        # Bulk creation models already-recorded, valid SS3 scores without
+        # re-running the score-entry form's offering validation.
+        ResultEntry.objects.bulk_create([
+            ResultEntry(student=students[0], term=term, subject=subject, ca_score=30, exam_score=60),
+            ResultEntry(student=students[1], term=term, subject=subject, ca_score=20, exam_score=50),
+        ])
+        TermResult.objects.create(
+            student=students[0], term=term, overall_total=90, average=90,
+            is_published=True, position_in_class="",
+        )
+        TermResult.objects.create(
+            student=students[1], term=term, overall_total=70, average=70,
+            is_published=True, position_in_class="",
+        )
+
+        services.recalculate_positions_for_term(term)
+
+        self.assertEqual(
+            TermResult.objects.get(student=students[0], term=term).position_in_class,
+            "1st out of 2",
+        )
+        self.assertEqual(
+            TermResult.objects.get(student=students[1], term=term).position_in_class,
+            "2nd out of 2",
+        )
+        self.assertEqual(
+            ResultEntry.objects.get(student=students[0], term=term).position_in_subject,
+            "1st",
+        )
+
+    def test_ss3_overall_positions_combine_all_ss3_classroom_records(self):
+        from apps.results import services
+        from apps.results.models import (
+            EnrollmentSubjectOffering, ResultEntry, StudentEnrollment, TermResult,
+        )
+
+        session = AcademicSession.objects.create(
+            label="2027/2028", start_date=datetime.date(2027, 9, 1),
+            end_date=datetime.date(2028, 7, 31), is_current=True,
+        )
+        term = Term.objects.create(session=session, name="first")
+        ss3a = ClassRoom.objects.create(name="SS3A", level="ss3", arm="A")
+        ss3b = ClassRoom.objects.create(name="SS3B", level="ss3", arm="B")
+        department = Department.objects.create(name="SS3 Combined Rank")
+        subject = Subject.objects.create(
+            name="English Studies", department=department, level="senior", track="core"
+        )
+        learners = []
+        for index, (classroom, average) in enumerate(((ss3a, 90), (ss3b, 80)), start=1):
+            student = Student.objects.create(
+                first_name="Combined", last_name=f"Learner{index}",
+                admission_number=f"SS3-COMBINED-{index}",
+            )
+            enrollment = StudentEnrollment.objects.create(
+                student=student, academic_session=session, classroom=classroom,
+                admission_number=f"SS3COMB{index:03d}", sequence=1,
+            )
+            EnrollmentSubjectOffering.objects.create(
+                enrollment=enrollment, subject=subject, status="offered"
+            )
+            ResultEntry.objects.create(
+                student=student, term=term, subject=subject,
+                ca_score=min(30, average / 2), exam_score=average - min(30, average / 2),
+            )
+            TermResult.objects.create(
+                student=student, term=term, overall_total=average, average=average,
+            )
+            learners.append(student)
+
+        services.recalculate_positions_for_term(term)
+        self.assertEqual(
+            TermResult.objects.get(student=learners[0], term=term).position_in_class,
+            "1st out of 2",
+        )
+        self.assertEqual(
+            TermResult.objects.get(student=learners[1], term=term).position_in_class,
+            "2nd out of 2",
+        )
 
     def test_positions_never_cross_class_boundaries(self):
         from apps.results import services

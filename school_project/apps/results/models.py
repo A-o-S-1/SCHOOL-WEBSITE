@@ -629,29 +629,35 @@ class ResultEntry(models.Model):
                 "A verified score must record both the verifying staff member and timestamp."
             )
 
+        original = None
         if self.pk and not self._state.adding:
             original = type(self)._base_manager.using(self._state.db or "default").filter(
                 pk=self.pk
-            ).values("student_id", "term_id").first()
-            if original and TermResult.objects.filter(
+            ).values("student_id", "term_id", "subject_id").first()
+
+        if self.student_id and self.term_id:
+            published_now = TermResult.objects.filter(
+                student_id=self.student_id, term_id=self.term_id, is_published=True
+            ).exists()
+            published_before = bool(original and TermResult.objects.filter(
                 student_id=original["student_id"],
                 term_id=original["term_id"],
                 is_published=True,
-            ).exists():
+            ).exists())
+            association_changed = bool(original and (
+                original["student_id"] != self.student_id
+                or original["term_id"] != self.term_id
+                or original["subject_id"] != self.subject_id
+            ))
+            if (published_before or published_now) and association_changed:
                 raise ValidationError(
-                    "Published term result entries are immutable. Reopen the result through an authorized workflow first."
+                    "Student, term, and subject associations cannot be changed after publication."
+                )
+            if published_now and original is None:
+                raise ValidationError(
+                    "A new subject result cannot be added after publication; only existing scores may be corrected."
                 )
 
-        if self.student_id and self.term_id:
-            published = TermResult.objects.filter(
-                student_id=self.student_id,
-                term_id=self.term_id,
-                is_published=True,
-            ).exists()
-            if published:
-                raise ValidationError(
-                    "Published term results cannot be modified without an authorized reopening workflow."
-                )
             enrollment = StudentEnrollment.objects.filter(
                 student_id=self.student_id,
                 academic_session_id=self.term.session_id,
@@ -766,6 +772,18 @@ class TermResult(models.Model):
 
     def clean(self):
         super().clean()
+        original = None
+        if self.pk and not self._state.adding:
+            original = type(self)._base_manager.using(self._state.db or "default").filter(
+                pk=self.pk
+            ).values("student_id", "term_id", "is_published").first()
+        if original and (original["is_published"] or self.is_published) and (
+            original["student_id"] != self.student_id
+            or original["term_id"] != self.term_id
+        ):
+            raise ValidationError(
+                "Student and term associations cannot be changed after publication."
+            )
         # Publication eligibility is controlled by staff permissions and the
         # approval workflow. Incomplete results may be published when an
         # authorised administrator or designated class teacher approves them.

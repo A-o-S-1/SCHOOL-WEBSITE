@@ -15,7 +15,7 @@ from apps.results.models import (
     AcademicSession, EnrollmentSubjectOffering, ResultEntry, ResultEntryAudit,
     ResultEntryVerificationAudit, StudentEnrollment, Term, TermResult,
 )
-from apps.results.services import recalculate_term_result_totals_bulk
+from apps.results.services import recalculate_term_result_totals_bulk, recalculate_positions_for_term
 from .forms import AdminSelfAssignmentForm, BulkTeachingAssignmentForm, ScoreInputForm, TeacherAuthenticationForm
 from .models import (
     AdminScoreAssignment, ClassTeacherAssignment, StaffMember, TeachingAssignment,
@@ -233,8 +233,9 @@ def _score_roster(assignment, term):
         student_id__in=[row.student_id for row in offered_enrollments],
         is_published=True,
     ).values_list("student_id", flat=True))
-    editable = [row for row in offered_enrollments if row.student_id not in published_student_ids]
-    return editable, len(offered_enrollments) - len(editable)
+    # Published students remain visible so authorised staff can correct
+    # existing CA/Exam entries. New subject rows remain prohibited below.
+    return offered_enrollments, len(published_student_ids)
 
 
 def _score_entry_page(request, assignment_kind, assignment_id):
@@ -314,9 +315,9 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                         locked_summaries = list(TermResult.objects.select_for_update().filter(
                             term=term, student_id__in=expected_ids
                         ).order_by("student_id"))
-                        if any(row.is_published for row in locked_summaries):
-                            raise ValidationError("A student's result was published while this page was open. No scores were saved; reload the page.")
-
+                        published_summary_ids = {
+                            row.student_id for row in locked_summaries if row.is_published
+                        }
                         existing_entries = {row.student_id: row for row in ResultEntry.objects.select_for_update().filter(
                             term=term, subject=assignment.subject, student_id__in=expected_ids
                         ).order_by("student_id")}
@@ -362,6 +363,10 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                                     status="offered",
                                 )
                             if entry is None:
+                                if student_id in published_summary_ids:
+                                    raise ValidationError(
+                                        f"Cannot add a new {assignment.subject.name} result for {enrollment.student.full_name} after publication. Existing scores may be corrected."
+                                    )
                                 entry = ResultEntry(
                                     student_id=student_id, term=term, subject=assignment.subject,
                                     ca_score=ca, exam_score=exam,
@@ -408,9 +413,10 @@ def _score_entry_page(request, assignment_kind, assignment_id):
                                 [enrollment_by_student[row.student_id].student for row in changed_entries],
                                 term,
                             )
+                            recalculate_positions_for_term(term)
                         saved_count = len(changed_entries)
                     if saved_count:
-                        messages.success(request, f"Saved scores for {saved_count} student(s). Term totals were recalculated; results remain unpublished.")
+                        messages.success(request, f"Saved or corrected scores for {saved_count} student(s). Totals, averages and positions were recalculated; existing publication status was preserved.")
                     else:
                         messages.info(request, "No scores were changed. Enter both CA and Exam scores for at least one student.")
                     target = reverse(
@@ -449,7 +455,7 @@ def _score_entry_page(request, assignment_kind, assignment_id):
         if assignment.academic_session.is_current
         else {}
     ),
-).count() - len(roster) - published_count,
+).count() - len(roster),
         "is_admin_entry": assignment_kind == "admin",
     })
 

@@ -617,8 +617,6 @@ def recalculate_term_result_totals(student, term):
     count = aggregate["count"] or 0
     total = aggregate["total"] or 0
     term_result, created = TermResult.objects.get_or_create(student=student, term=term)
-    if term_result.is_published:
-        return term_result
 
     # An explicit 0/0 row marks an offered subject as NOT SAT. A completely
     # missing row is different: staff have not recorded a status for that
@@ -675,9 +673,6 @@ def recalculate_term_result_totals_bulk(students, term):
     summaries = list(TermResult.objects.select_for_update().filter(
         term=term, student_id__in=student_ids
     ).order_by("student_id"))
-    if any(row.is_published for row in summaries):
-        raise ValidationError("Published term results cannot be recalculated.")
-
     ss3_student_ids = set(StudentEnrollment.objects.filter(
         academic_session=term.session, student_id__in=student_ids,
         classroom__level="ss3",
@@ -756,45 +751,51 @@ def recalculate_term_result_totals_bulk(students, term):
 
 
 def recalculate_positions_for_term(term):
-    """Rank only complete term results, within each session classroom."""
+    """Rank complete results by classroom, treating all SS3 enrolments as one cohort."""
     entries_updated = 0
     term_results_updated = 0
 
+    processed_ss3_group = False
     for classroom in ClassRoom.objects.all():
-        student_ids = list(
-            StudentEnrollment.objects.filter(
+        if classroom.level.lower() == "ss3":
+            if processed_ss3_group:
+                continue
+            processed_ss3_group = True
+            enrollment_scope = StudentEnrollment.objects.filter(
+                academic_session=term.session,
+                classroom__level__iexact="ss3",
+                student__is_active=True,
+            )
+        else:
+            enrollment_scope = StudentEnrollment.objects.filter(
                 academic_session=term.session,
                 classroom=classroom,
                 student__is_active=True,
-            ).values_list("student_id", flat=True)
-        )
+            )
+        student_ids = list(enrollment_scope.values_list("student_id", flat=True))
         if not student_ids:
             continue
 
         term_results = list(
             TermResult.objects.filter(term=term, student_id__in=student_ids)
         )
-        published_student_ids = {
-            result.student_id for result in term_results if result.is_published
-        }
+        # Rankings are derived data and may need repair after publication
+        # (for example, if an older workflow published summaries before the
+        # ranking action ran). Recalculate every complete result, including
+        # already-published results, so the explicit ranking action can repair
+        # blank or stale positions without unpublishing student results.
         rankable_results = [
             result for result in term_results
-            if not result.is_incomplete
-            and not result.is_published
-            and result.average is not None
+            if not result.is_incomplete and result.average is not None
         ]
         rankable_student_ids = {result.student_id for result in rankable_results}
-        unrankable_student_ids = (
-            set(student_ids) - rankable_student_ids - published_student_ids
-        )
+        unrankable_student_ids = set(student_ids) - rankable_student_ids
         unrankable_results = [
             result for result in term_results
             if result.student_id in unrankable_student_ids
         ]
 
-        # Incomplete or scoreless students receive no subject rank or class
-        # rank. Published records are left untouched; ranking must be completed
-        # before release.
+        # Incomplete or scoreless students receive no subject rank or class rank.
         for result in unrankable_results:
             result.position_in_class = ""
         if unrankable_results:
@@ -803,7 +804,7 @@ def recalculate_positions_for_term(term):
             )
             unrankable_entries = list(
                 ResultEntry.objects.filter(
-                    student_id__in=unrankable_student_ids - published_student_ids,
+                    student_id__in=unrankable_student_ids,
                     term=term,
                 )
             )
@@ -814,15 +815,39 @@ def recalculate_positions_for_term(term):
                     unrankable_entries, ["position_in_subject"], batch_size=500
                 )
 
+        # Load enrolments, offerings and sat score rows in bounded queries.
+        # This keeps the automatic post-correction ranking pass efficient for
+        # a full class instead of issuing one query per student.
+        enrollment_rows = list(StudentEnrollment.objects.filter(
+            academic_session=term.session, student_id__in=rankable_student_ids
+        ).values_list("id", "student_id", "classroom__level"))
+        enrollment_ids = [row[0] for row in enrollment_rows]
+        ss3_student_ids = {
+            student_id for _enrollment_id, student_id, level in enrollment_rows
+            if level.lower() == "ss3"
+        }
+        offering_rows = list(EnrollmentSubjectOffering.objects.filter(
+            enrollment_id__in=enrollment_ids
+        ).values_list("enrollment__student_id", "subject_id", "status"))
+        students_with_offerings = set()
+        offered_subjects_by_student = {}
+        for offered_student_id, subject_id, status in offering_rows:
+            students_with_offerings.add(offered_student_id)
+            if status == "offered":
+                offered_subjects_by_student.setdefault(offered_student_id, set()).add(subject_id)
+
+        from django.db.models import Q
         entries = []
-        for student_id in student_ids:
-            if student_id not in rankable_student_ids:
-                continue
-            student = Student.objects.filter(pk=student_id).first()
-            if student:
-                entries.extend(
-                    eligible_result_entries(student, term).select_related("subject")
-                )
+        for entry in ResultEntry.objects.filter(
+            term=term, student_id__in=rankable_student_ids
+        ).filter(Q(ca_score__gt=0) | Q(exam_score__gt=0)).select_related("subject"):
+            student_id = entry.student_id
+            if (
+                student_id in ss3_student_ids
+                or student_id not in students_with_offerings
+                or entry.subject_id in offered_subjects_by_student.get(student_id, set())
+            ):
+                entries.append(entry)
 
         by_subject = {}
         for entry in entries:
