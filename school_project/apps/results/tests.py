@@ -2698,6 +2698,88 @@ class RecalculatePositionsServiceTests(TestCase):
             ResultEntry.objects.get(student=students[0], term=term).position_in_subject,
             "1st",
         )
+        second_entry = ResultEntry.objects.get(student=students[1], term=term)
+        self.assertEqual(second_entry.position_in_subject, "2nd")
+        self.assertEqual(second_entry.subject_class_average, 80)
+
+    def test_combined_ss3_ranks_saved_average_even_when_incomplete_flag_is_set(self):
+        from apps.results import services
+        from apps.results.models import ResultEntry, StudentEnrollment, TermResult
+
+        session = AcademicSession.objects.create(
+            label="2028/2029", start_date=datetime.date(2028, 9, 1),
+            end_date=datetime.date(2029, 7, 31), is_current=True,
+        )
+        term = Term.objects.create(session=session, name="first")
+        ss3a = ClassRoom.objects.create(name="SS3A", level="ss3", arm="A")
+        ss3b = ClassRoom.objects.create(name="SS3B", level="ss3", arm="B")
+        students = []
+        for index, (classroom, average, incomplete) in enumerate(
+            ((ss3a, 88, True), (ss3b, 88, False), (ss3b, 72, False)), start=1
+        ):
+            student = Student.objects.create(
+                first_name="Policy", last_name=f"Student{index}",
+                admission_number=f"SS3-POLICY-{index}", is_active=(index != 1),
+            )
+            StudentEnrollment.objects.create(
+                student=student, academic_session=session, classroom=classroom,
+                admission_number=f"SS3POL{index:03d}", sequence=index,
+            )
+            TermResult.objects.create(
+                student=student, term=term, overall_total=average * 6,
+                average=average, is_incomplete=incomplete, is_published=True,
+            )
+            students.append(student)
+
+        services.recalculate_positions_for_term(term)
+        self.assertEqual(
+            TermResult.objects.get(student=students[0], term=term).position_in_class,
+            "1st out of 3",
+        )
+        self.assertEqual(
+            TermResult.objects.get(student=students[1], term=term).position_in_class,
+            "1st out of 3",
+        )
+        self.assertEqual(
+            TermResult.objects.get(student=students[2], term=term).position_in_class,
+            "3rd out of 3",
+        )
+
+    def test_session_can_switch_ss3_to_separate_arm_policy(self):
+        from apps.results import services
+        from apps.results.models import StudentEnrollment, TermResult
+
+        session = AcademicSession.objects.create(
+            label="2029/2030", start_date=datetime.date(2029, 9, 1),
+            end_date=datetime.date(2030, 7, 31), ss3_ranking_mode="separate",
+        )
+        term = Term.objects.create(session=session, name="first")
+        ss3a = ClassRoom.objects.create(name="SS3A", level="ss3", arm="A")
+        ss3b = ClassRoom.objects.create(name="SS3B", level="ss3", arm="B")
+        students = []
+        for index, (classroom, average) in enumerate(((ss3a, 90), (ss3b, 80)), start=1):
+            student = Student.objects.create(
+                first_name="Separate", last_name=f"Student{index}",
+                admission_number=f"SS3-SEPARATE-{index}",
+            )
+            StudentEnrollment.objects.create(
+                student=student, academic_session=session, classroom=classroom,
+                admission_number=f"SS3SEP{index:03d}", sequence=1,
+            )
+            TermResult.objects.create(
+                student=student, term=term, overall_total=average * 6,
+                average=average,
+            )
+            students.append(student)
+        services.recalculate_positions_for_term(term)
+        self.assertEqual(
+            TermResult.objects.get(student=students[0], term=term).position_in_class,
+            "1st out of 1",
+        )
+        self.assertEqual(
+            TermResult.objects.get(student=students[1], term=term).position_in_class,
+            "1st out of 1",
+        )
 
     def test_ss3_overall_positions_combine_all_ss3_classroom_records(self):
         from apps.results import services

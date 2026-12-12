@@ -30,6 +30,19 @@ class AcademicSession(models.Model):
         help_text="The session currently in progress. Only one session should be current — "
         "saving this as current automatically un-marks any other session.",
     )
+    SS3_RANKING_MODE_CHOICES = [
+        ("combined", "Combined SS3 — rank all SS3 students together"),
+        ("separate", "Separate SS3 arms — use normal classroom rankings"),
+    ]
+    ss3_ranking_mode = models.CharField(
+        max_length=12,
+        choices=SS3_RANKING_MODE_CHOICES,
+        default="combined",
+        help_text=(
+            "Controls SS3 ranking for this academic session. Combined is the default; "
+            "select Separate SS3 arms only when SS3 has been split into distinct arms."
+        ),
+    )
 
     class Meta:
         ordering = ["-start_date"]

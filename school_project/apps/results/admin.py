@@ -96,8 +96,8 @@ class SessionEnrollmentClassFilter(admin.SimpleListFilter):
 
 @admin.register(AcademicSession)
 class AcademicSessionAdmin(admin.ModelAdmin):
-    list_display = ("label", "start_date", "end_date", "is_current")
-    list_editable = ("is_current",)
+    list_display = ("label", "start_date", "end_date", "is_current", "ss3_ranking_mode")
+    list_editable = ("is_current", "ss3_ranking_mode")
 
 
 @admin.register(Term)

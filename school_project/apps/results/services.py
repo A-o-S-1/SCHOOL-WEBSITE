@@ -750,64 +750,123 @@ def recalculate_term_result_totals_bulk(students, term):
     return summaries
 
 
-def recalculate_positions_for_term(term):
-    """Rank complete results by classroom, treating all SS3 enrolments as one cohort."""
-    entries_updated = 0
-    term_results_updated = 0
+def _recalculate_combined_ss3_positions(term):
+    """Rank the whole SS3 cohort for one session/term, independent of SS3 arms.
 
-    processed_ss3_group = False
-    for classroom in ClassRoom.objects.all():
-        if classroom.level.lower() == "ss3":
-            if processed_ss3_group:
-                continue
-            processed_ss3_group = True
-            enrollment_scope = StudentEnrollment.objects.filter(
-                academic_session=term.session,
-                classroom__level__iexact="ss3",
-                student__is_active=True,
-            )
-        else:
-            enrollment_scope = StudentEnrollment.objects.filter(
-                academic_session=term.session,
-                classroom=classroom,
-                student__is_active=True,
-            )
+    A saved average is the overall-ranking eligibility criterion for combined
+    SS3. In particular, an incomplete flag must not suppress an already
+    calculated average imported or retained on a published result.
+    """
+    from django.db.models import Q
+
+    student_ids = set(StudentEnrollment.objects.filter(
+        academic_session=term.session,
+        classroom__level__iexact="ss3",
+    ).values_list("student_id", flat=True))
+    if not student_ids:
+        return 0, 0
+
+    summaries = list(TermResult.objects.filter(term=term, student_id__in=student_ids))
+    rankable = [row for row in summaries if row.average is not None]
+    unrankable = [row for row in summaries if row.average is None]
+    for row in unrankable:
+        row.position_in_class = ""
+    if unrankable:
+        TermResult.objects.bulk_update(unrankable, ["position_in_class"], batch_size=500)
+
+    # Subject ranking is based on actual sat score rows, not the student's
+    # overall incomplete flag or a legacy per-arm subject offering record.
+    entries = list(ResultEntry.objects.filter(
+        term=term,
+        student_id__in=student_ids,
+    ).filter(Q(ca_score__gt=0) | Q(exam_score__gt=0)).select_related("subject"))
+    by_subject = {}
+    for entry in entries:
+        by_subject.setdefault(entry.subject_id, []).append(entry)
+
+    entries_updated = 0
+    for subject_entries in by_subject.values():
+        subject_entries.sort(key=lambda row: row.total_score, reverse=True)
+        class_average = round(
+            sum(row.total_score for row in subject_entries) / len(subject_entries), 1
+        )
+        rank, previous_score = 0, None
+        for index, entry in enumerate(subject_entries):
+            if entry.total_score != previous_score:
+                rank = index + 1
+                previous_score = entry.total_score
+            entry.position_in_subject = ordinal(rank)
+            entry.subject_class_average = class_average
+        ResultEntry.objects.bulk_update(
+            subject_entries,
+            ["position_in_subject", "subject_class_average"],
+            batch_size=500,
+        )
+        entries_updated += len(subject_entries)
+
+    rankable.sort(key=lambda row: row.average, reverse=True)
+    cohort_size = len(rankable)
+    rank, previous_average = 0, None
+    for index, result in enumerate(rankable):
+        if result.average != previous_average:
+            rank = index + 1
+            previous_average = result.average
+        result.position_in_class = f"{ordinal(rank)} out of {cohort_size}"
+    if rankable:
+        TermResult.objects.bulk_update(
+            rankable, ["position_in_class"], batch_size=500
+        )
+    return entries_updated, len(rankable) + len(unrankable)
+
+
+def recalculate_positions_for_term(term):
+    """Recalculate rankings using the policy configured for the term's session."""
+    from django.db.models import Q
+
+    combined_ss3 = getattr(term.session, "ss3_ranking_mode", "combined") == "combined"
+    if combined_ss3:
+        ss3_entries, ss3_summaries = _recalculate_combined_ss3_positions(term)
+    else:
+        ss3_entries, ss3_summaries = 0, 0
+
+    entries_updated = ss3_entries
+    term_results_updated = ss3_summaries
+
+    # SS3 is handled by the dedicated session policy above. The ordinary
+    # classroom ranking path remains unchanged for JSS, SS1 and SS2.
+    classrooms = (
+        ClassRoom.objects.exclude(level__iexact="ss3")
+        if combined_ss3 else ClassRoom.objects.all()
+    )
+    for classroom in classrooms:
+        enrollment_scope = StudentEnrollment.objects.filter(
+            academic_session=term.session,
+            classroom=classroom,
+            student__is_active=True,
+        )
         student_ids = list(enrollment_scope.values_list("student_id", flat=True))
         if not student_ids:
             continue
 
-        term_results = list(
-            TermResult.objects.filter(term=term, student_id__in=student_ids)
-        )
-        # Rankings are derived data and may need repair after publication
-        # (for example, if an older workflow published summaries before the
-        # ranking action ran). Recalculate every complete result, including
-        # already-published results, so the explicit ranking action can repair
-        # blank or stale positions without unpublishing student results.
+        term_results = list(TermResult.objects.filter(term=term, student_id__in=student_ids))
         rankable_results = [
             result for result in term_results
             if not result.is_incomplete and result.average is not None
         ]
         rankable_student_ids = {result.student_id for result in rankable_results}
-        unrankable_student_ids = set(student_ids) - rankable_student_ids
         unrankable_results = [
             result for result in term_results
-            if result.student_id in unrankable_student_ids
+            if result.student_id not in rankable_student_ids
         ]
-
-        # Incomplete or scoreless students receive no subject rank or class rank.
         for result in unrankable_results:
             result.position_in_class = ""
         if unrankable_results:
             TermResult.objects.bulk_update(
                 unrankable_results, ["position_in_class"], batch_size=500
             )
-            unrankable_entries = list(
-                ResultEntry.objects.filter(
-                    student_id__in=unrankable_student_ids,
-                    term=term,
-                )
-            )
+            unrankable_entries = list(ResultEntry.objects.filter(
+                student_id__in={row.student_id for row in unrankable_results}, term=term
+            ))
             for entry in unrankable_entries:
                 entry.position_in_subject = ""
             if unrankable_entries:
@@ -815,50 +874,33 @@ def recalculate_positions_for_term(term):
                     unrankable_entries, ["position_in_subject"], batch_size=500
                 )
 
-        # Load enrolments, offerings and sat score rows in bounded queries.
-        # This keeps the automatic post-correction ranking pass efficient for
-        # a full class instead of issuing one query per student.
-        enrollment_rows = list(StudentEnrollment.objects.filter(
+        enrollment_ids = list(StudentEnrollment.objects.filter(
             academic_session=term.session, student_id__in=rankable_student_ids
-        ).values_list("id", "student_id", "classroom__level"))
-        enrollment_ids = [row[0] for row in enrollment_rows]
-        ss3_student_ids = {
-            student_id for _enrollment_id, student_id, level in enrollment_rows
-            if level.lower() == "ss3"
-        }
+        ).values_list("id", flat=True))
         offering_rows = list(EnrollmentSubjectOffering.objects.filter(
             enrollment_id__in=enrollment_ids
         ).values_list("enrollment__student_id", "subject_id", "status"))
         students_with_offerings = set()
         offered_subjects_by_student = {}
-        for offered_student_id, subject_id, status in offering_rows:
-            students_with_offerings.add(offered_student_id)
+        for sid, subject_id, status in offering_rows:
+            students_with_offerings.add(sid)
             if status == "offered":
-                offered_subjects_by_student.setdefault(offered_student_id, set()).add(subject_id)
+                offered_subjects_by_student.setdefault(sid, set()).add(subject_id)
 
-        from django.db.models import Q
         entries = []
         for entry in ResultEntry.objects.filter(
             term=term, student_id__in=rankable_student_ids
         ).filter(Q(ca_score__gt=0) | Q(exam_score__gt=0)).select_related("subject"):
-            student_id = entry.student_id
-            if (
-                student_id in ss3_student_ids
-                or student_id not in students_with_offerings
-                or entry.subject_id in offered_subjects_by_student.get(student_id, set())
-            ):
+            sid = entry.student_id
+            if sid not in students_with_offerings or entry.subject_id in offered_subjects_by_student.get(sid, set()):
                 entries.append(entry)
 
         by_subject = {}
         for entry in entries:
             by_subject.setdefault(entry.subject_id, []).append(entry)
-
         for subject_entries in by_subject.values():
-            subject_entries.sort(key=lambda entry: entry.total_score, reverse=True)
-            average = round(
-                sum(entry.total_score for entry in subject_entries) / len(subject_entries),
-                1,
-            )
+            subject_entries.sort(key=lambda row: row.total_score, reverse=True)
+            average = round(sum(row.total_score for row in subject_entries) / len(subject_entries), 1)
             rank, previous_score = 0, None
             for index, entry in enumerate(subject_entries):
                 if entry.total_score != previous_score:
@@ -867,30 +909,23 @@ def recalculate_positions_for_term(term):
                 entry.position_in_subject = ordinal(rank)
                 entry.subject_class_average = average
             ResultEntry.objects.bulk_update(
-                subject_entries,
-                ["position_in_subject", "subject_class_average"],
-                batch_size=500,
+                subject_entries, ["position_in_subject", "subject_class_average"], batch_size=500
             )
             entries_updated += len(subject_entries)
 
-        complete_results = rankable_results
-        complete_results.sort(
-            key=lambda result: (
-                result.average if result.average is not None else -1
-            ),
-            reverse=True,
-        )
-        total_complete = len(complete_results)
+        rankable_results.sort(key=lambda row: row.average, reverse=True)
+        cohort_size = len(rankable_results)
         rank, previous_average = 0, None
-        for index, term_result in enumerate(complete_results):
-            if term_result.average != previous_average:
+        for index, result in enumerate(rankable_results):
+            if result.average != previous_average:
                 rank = index + 1
-                previous_average = term_result.average
-            term_result.position_in_class = f"{ordinal(rank)} out of {total_complete}"
-        if complete_results:
+                previous_average = result.average
+            result.position_in_class = f"{ordinal(rank)} out of {cohort_size}"
+        if rankable_results:
             TermResult.objects.bulk_update(
-                complete_results, ["position_in_class"], batch_size=500
+                rankable_results, ["position_in_class"], batch_size=500
             )
-            term_results_updated += len(complete_results)
+            term_results_updated += len(rankable_results)
+        term_results_updated += len(unrankable_results)
 
     return entries_updated, term_results_updated
